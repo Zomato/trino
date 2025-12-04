@@ -33,6 +33,8 @@ import io.trino.plugin.opa.schema.OpaQueryResult;
 import io.trino.plugin.opa.schema.OpaRowFiltersQueryResult;
 import io.trino.spi.security.SystemAccessControl;
 import io.trino.spi.security.SystemAccessControlFactory;
+import jakarta.annotation.Nullable;
+import jakarta.inject.Inject;
 
 import java.util.Map;
 import java.util.Optional;
@@ -86,11 +88,14 @@ public class OpaAccessControlFactory
                             () -> httpClientBinder(binder).bindHttpClient("opa", ForOpa.class).withTracing());
                     context.ifPresentOrElse(
                             actualContext -> {
-                                binder.bind(OpaPluginContext.class).toInstance(new OpaPluginContext(actualContext.getVersion()));
                                 binder.bind(OpenTelemetry.class).toInstance(actualContext.getOpenTelemetry());
                                 binder.bind(Tracer.class).toInstance(actualContext.getTracer());
                             },
-                            () -> binder.bind(OpaPluginContext.class).toInstance(new OpaPluginContext("UNKNOWN")));
+                            () -> {});
+                    binder.bind(OpaPluginContext.class)
+                            .toProvider(OpaPluginContextProvider.class)
+                            .in(Scopes.SINGLETON);
+                    binder.bind(SystemAccessControlContext.class).toProvider(() -> context.orElse(null));
                     binder.bind(OpaHighLevelClient.class);
                     binder.bind(Key.get(Executor.class, ForOpa.class))
                             .toProvider(ExecutorProvider.class)
@@ -103,7 +108,32 @@ public class OpaAccessControlFactory
                 .doNotInitializeLogging()
                 .setRequiredConfigurationProperties(config)
                 .initialize();
+
         return injector.getInstance(SystemAccessControl.class);
+    }
+
+    private static class OpaPluginContextProvider
+            implements Provider<OpaPluginContext>
+    {
+        private final OpaConfig opaConfig;
+        private final SystemAccessControlContext context;
+
+        @Inject
+        private OpaPluginContextProvider(OpaConfig opaConfig, @Nullable SystemAccessControlContext context)
+        {
+            this.opaConfig = requireNonNull(opaConfig, "opaConfig is null");
+            this.context = context;
+        }
+
+        @Override
+        public OpaPluginContext get()
+        {
+            String version = context != null ? context.getVersion() : "UNKNOWN";
+            return new OpaPluginContext(
+                    version,
+                    opaConfig.getClusterName(),
+                    opaConfig.getSource());
+        }
     }
 
     private static class ExecutorProvider

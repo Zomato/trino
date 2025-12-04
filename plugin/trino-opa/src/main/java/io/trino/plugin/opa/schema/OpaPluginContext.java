@@ -13,12 +13,16 @@
  */
 package io.trino.plugin.opa.schema;
 
+import java.util.Optional;
+
 import static java.util.Objects.requireNonNull;
 
-public record OpaPluginContext(String trinoVersion)
+public record OpaPluginContext(String trinoVersion, Optional<String> clusterName, Optional<String> source)
 {
     public OpaPluginContext
     {
         requireNonNull(trinoVersion, "trinoVersion is null");
+        requireNonNull(clusterName, "clusterName is null");
+        requireNonNull(source, "source is null");
     }
 }

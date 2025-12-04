@@ -36,7 +36,9 @@ public class TestOpaConfig
                 .setOpaBatchColumnMaskingUri(null)
                 .setLogRequests(false)
                 .setLogResponses(false)
-                .setAllowPermissionManagementOperations(false));
+                .setAllowPermissionManagementOperations(false)
+                .setClusterName(null)
+                .setSource(null));
     }
 
     @Test
@@ -51,6 +53,8 @@ public class TestOpaConfig
                 .put("opa.log-requests", "true")
                 .put("opa.log-responses", "true")
                 .put("opa.allow-permission-management-operations", "true")
+                .put("opa.cluster-name", "test-cluster")
+                .put("opa.source", "test-source")
                 .buildOrThrow();
 
         OpaConfig expected = new OpaConfig()
@@ -61,7 +65,9 @@ public class TestOpaConfig
                 .setOpaBatchColumnMaskingUri(URI.create("https://opa-column-masking.example.com"))
                 .setLogRequests(true)
                 .setLogResponses(true)
-                .setAllowPermissionManagementOperations(true);
+                .setAllowPermissionManagementOperations(true)
+                .setClusterName("test-cluster")
+                .setSource("test-source");
 
         assertFullMapping(properties, expected);
     }

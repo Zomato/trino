@@ -31,6 +31,8 @@ public class OpaConfig
     private Optional<URI> opaRowFiltersUri = Optional.empty();
     private Optional<URI> opaColumnMaskingUri = Optional.empty();
     private Optional<URI> opaBatchColumnMaskingUri = Optional.empty();
+    private Optional<String> clusterName = Optional.empty();
+    private Optional<String> source = Optional.empty();
 
     @NotNull
     public URI getOpaUri()
@@ -138,6 +140,34 @@ public class OpaConfig
     public OpaConfig setOpaBatchColumnMaskingUri(URI opaBatchColumnMaskingUri)
     {
         this.opaBatchColumnMaskingUri = Optional.ofNullable(opaBatchColumnMaskingUri);
+        return this;
+    }
+
+    @NotNull
+    public Optional<String> getClusterName()
+    {
+        return clusterName;
+    }
+
+    @Config("opa.cluster-name")
+    @ConfigDescription("Cluster name to be sent to OPA for authorization decisions")
+    public OpaConfig setClusterName(String clusterName)
+    {
+        this.clusterName = Optional.ofNullable(clusterName);
+        return this;
+    }
+
+    @NotNull
+    public Optional<String> getSource()
+    {
+        return source;
+    }
+
+    @Config("opa.source")
+    @ConfigDescription("Source identifier to be sent to OPA for authorization decisions")
+    public OpaConfig setSource(String source)
+    {
+        this.source = Optional.ofNullable(source);
         return this;
     }
 }
