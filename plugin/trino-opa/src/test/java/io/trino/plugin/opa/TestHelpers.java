@@ -92,8 +92,7 @@ public final class TestHelpers
         config.getOpaRowFiltersUri().ifPresent(rowFiltersUri -> configBuilder.put("opa.policy.row-filters-uri", rowFiltersUri.toString()));
         config.getOpaColumnMaskingUri().ifPresent(columnMaskingUri -> configBuilder.put("opa.policy.column-masking-uri", columnMaskingUri.toString()));
         config.getOpaBatchColumnMaskingUri().ifPresent(batchColumnMaskingUri -> configBuilder.put("opa.policy.batch-column-masking-uri", batchColumnMaskingUri.toString()));
-        config.getClusterName().ifPresent(clusterName -> configBuilder.put("opa.cluster-name", clusterName));
-        config.getSource().ifPresent(source -> configBuilder.put("opa.source", source));
+        config.getClusterType().ifPresent(clusterName -> configBuilder.put("opa.cluster-type", clusterName));
         return configBuilder.buildOrThrow();
     }
 

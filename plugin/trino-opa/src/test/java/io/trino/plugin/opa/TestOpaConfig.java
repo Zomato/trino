@@ -37,8 +37,7 @@ public class TestOpaConfig
                 .setLogRequests(false)
                 .setLogResponses(false)
                 .setAllowPermissionManagementOperations(false)
-                .setClusterName(null)
-                .setSource(null));
+                .setClusterType(null));
     }
 
     @Test
@@ -53,8 +52,7 @@ public class TestOpaConfig
                 .put("opa.log-requests", "true")
                 .put("opa.log-responses", "true")
                 .put("opa.allow-permission-management-operations", "true")
-                .put("opa.cluster-name", "test-cluster")
-                .put("opa.source", "test-source")
+                .put("opa.cluster-type", "test-cluster")
                 .buildOrThrow();
 
         OpaConfig expected = new OpaConfig()
@@ -66,8 +64,7 @@ public class TestOpaConfig
                 .setLogRequests(true)
                 .setLogResponses(true)
                 .setAllowPermissionManagementOperations(true)
-                .setClusterName("test-cluster")
-                .setSource("test-source");
+                .setClusterType("test-cluster");
 
         assertFullMapping(properties, expected);
     }

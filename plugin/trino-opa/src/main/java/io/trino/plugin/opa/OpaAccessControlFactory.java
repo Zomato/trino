@@ -131,8 +131,7 @@ public class OpaAccessControlFactory
             String version = context != null ? context.getVersion() : "UNKNOWN";
             return new OpaPluginContext(
                     version,
-                    opaConfig.getClusterName(),
-                    opaConfig.getSource());
+                    opaConfig.getClusterType());
         }
     }
 

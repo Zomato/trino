@@ -17,12 +17,11 @@ import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
-public record OpaPluginContext(String trinoVersion, Optional<String> clusterName, Optional<String> source)
+public record OpaPluginContext(String trinoVersion, Optional<String> clusterType)
 {
     public OpaPluginContext
     {
         requireNonNull(trinoVersion, "trinoVersion is null");
-        requireNonNull(clusterName, "clusterName is null");
-        requireNonNull(source, "source is null");
+        requireNonNull(clusterType, "clusterType is null");
     }
 }
