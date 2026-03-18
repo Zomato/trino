@@ -17,18 +17,22 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaName;
+import io.trino.spi.connector.CatalogSchemaTableName;
+import io.trino.spi.connector.EntityKindAndName;
+import io.trino.spi.connector.EntityPrivilege;
+import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.security.GrantInfo;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.Privilege;
 import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.TrinoPrincipal;
 
+import java.util.List;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static java.lang.String.format;
 
 public class DisabledSystemSecurityMetadata
         implements SystemSecurityMetadata
@@ -53,12 +57,6 @@ public class DisabledSystemSecurityMetadata
 
     @Override
     public Set<String> listRoles(Session session)
-    {
-        return ImmutableSet.of();
-    }
-
-    @Override
-    public Set<RoleGrant> listAllRoleGrants(Session session, Optional<Set<String>> roles, Optional<Set<String>> grantees, OptionalLong limit)
     {
         return ImmutableSet.of();
     }
@@ -100,7 +98,13 @@ public class DisabledSystemSecurityMetadata
             Set<Privilege> privileges,
             TrinoPrincipal grantee, boolean grantOption)
     {
-        throw new TrinoException(NOT_SUPPORTED, format("Catalog '%s' does not support permission management", schemaName.getCatalogName()));
+        throw notSupportedException(schemaName.getCatalogName());
+    }
+
+    @Override
+    public void denySchemaPrivileges(Session session, CatalogSchemaName schemaName, Set<Privilege> privileges, TrinoPrincipal grantee)
+    {
+        throw notSupportedException(schemaName.getCatalogName());
     }
 
     @Override
@@ -110,24 +114,127 @@ public class DisabledSystemSecurityMetadata
             Set<Privilege> privileges,
             TrinoPrincipal grantee, boolean grantOption)
     {
-        throw new TrinoException(NOT_SUPPORTED, format("Catalog '%s' does not support permission management", schemaName.getCatalogName()));
+        throw notSupportedException(schemaName.getCatalogName());
     }
 
     @Override
     public void grantTablePrivileges(Session session, QualifiedObjectName tableName, Set<Privilege> privileges, TrinoPrincipal grantee, boolean grantOption)
     {
-        throw new TrinoException(NOT_SUPPORTED, format("Catalog '%s' does not support permission management", tableName.getCatalogName()));
+        throw notSupportedException(tableName.catalogName());
+    }
+
+    @Override
+    public void denyTablePrivileges(Session session, QualifiedObjectName tableName, Set<Privilege> privileges, TrinoPrincipal grantee)
+    {
+        throw notSupportedException(tableName.catalogName());
     }
 
     @Override
     public void revokeTablePrivileges(Session session, QualifiedObjectName tableName, Set<Privilege> privileges, TrinoPrincipal grantee, boolean grantOption)
     {
-        throw new TrinoException(NOT_SUPPORTED, format("Catalog '%s' does not support permission management", tableName.getCatalogName()));
+        throw notSupportedException(tableName.catalogName());
     }
 
     @Override
     public Set<GrantInfo> listTablePrivileges(Session session, QualifiedTablePrefix prefix)
     {
         return ImmutableSet.of();
+    }
+
+    @Override
+    public void grantEntityPrivileges(Session session, EntityKindAndName entity, Set<EntityPrivilege> privileges, TrinoPrincipal grantee, boolean grantOption)
+    {
+        throw notSupportedException(composeNameString(entity.name()));
+    }
+
+    @Override
+    public void denyEntityPrivileges(Session session, EntityKindAndName entity, Set<EntityPrivilege> privileges, TrinoPrincipal grantee)
+    {
+        throw notSupportedException(composeNameString(entity.name()));
+    }
+
+    @Override
+    public void revokeEntityPrivileges(Session session, EntityKindAndName entity, Set<EntityPrivilege> privileges, TrinoPrincipal grantee, boolean grantOption)
+    {
+        throw notSupportedException(composeNameString(entity.name()));
+    }
+
+    @Override
+    public Optional<TrinoPrincipal> getSchemaOwner(Session session, CatalogSchemaName schema)
+    {
+        return Optional.empty();
+    }
+
+    @Override
+    public void setSchemaOwner(Session session, CatalogSchemaName schema, TrinoPrincipal principal)
+    {
+        throw notSupportedException(schema.getCatalogName());
+    }
+
+    @Override
+    public void setTableOwner(Session session, CatalogSchemaTableName table, TrinoPrincipal principal)
+    {
+        throw notSupportedException(table.getCatalogName());
+    }
+
+    @Override
+    public Optional<Identity> getViewRunAsIdentity(Session session, CatalogSchemaTableName view)
+    {
+        return Optional.empty();
+    }
+
+    @Override
+    public void setViewOwner(Session session, CatalogSchemaTableName view, TrinoPrincipal principal)
+    {
+        throw notSupportedException(view.getCatalogName());
+    }
+
+    @Override
+    public Optional<Identity> getFunctionRunAsIdentity(Session session, CatalogSchemaFunctionName functionName)
+    {
+        return Optional.empty();
+    }
+
+    @Override
+    public void schemaCreated(Session session, CatalogSchemaName schema) {}
+
+    @Override
+    public void schemaRenamed(Session session, CatalogSchemaName sourceSchema, CatalogSchemaName targetSchema) {}
+
+    @Override
+    public void schemaDropped(Session session, CatalogSchemaName schema) {}
+
+    @Override
+    public void tableCreated(Session session, CatalogSchemaTableName table) {}
+
+    @Override
+    public void tableRenamed(Session session, CatalogSchemaTableName sourceTable, CatalogSchemaTableName targetTable) {}
+
+    @Override
+    public void tableDropped(Session session, CatalogSchemaTableName table) {}
+
+    @Override
+    public void columnCreated(Session session, CatalogSchemaTableName table, String column) {}
+
+    @Override
+    public void columnRenamed(Session session, CatalogSchemaTableName table, String oldName, String newName) {}
+
+    @Override
+    public void columnDropped(Session session, CatalogSchemaTableName table, String column) {}
+
+    @Override
+    public void columnTypeChanged(Session session, CatalogSchemaTableName table, String column, String oldType, String newType) {}
+
+    @Override
+    public void columnNotNullConstraintDropped(Session session, CatalogSchemaTableName table, String column) {}
+
+    private static TrinoException notSupportedException(String catalogName)
+    {
+        return new TrinoException(NOT_SUPPORTED, "Catalog does not support permission management: " + catalogName);
+    }
+
+    private String composeNameString(List<String> parts)
+    {
+        return parts.stream().collect(Collectors.joining("."));
     }
 }

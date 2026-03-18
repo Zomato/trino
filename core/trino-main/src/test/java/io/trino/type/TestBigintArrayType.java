@@ -13,39 +13,36 @@
  */
 package io.trino.type;
 
-import io.trino.metadata.Metadata;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
+import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeSignature.arrayType;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestBigintArrayType
         extends AbstractTestType
 {
     public TestBigintArrayType()
     {
-        this(createTestMetadataManager());
+        super(TESTING_TYPE_MANAGER.getType(arrayType(BIGINT.getTypeSignature())), List.class, createTestBlock(TESTING_TYPE_MANAGER.getType(arrayType(BIGINT.getTypeSignature()))));
     }
 
-    private TestBigintArrayType(Metadata metadata)
-    {
-        super(metadata.getType(arrayType(BIGINT.getTypeSignature())), List.class, createTestBlock(metadata.getType(arrayType(BIGINT.getTypeSignature()))));
-    }
-
-    public static Block createTestBlock(Type arrayType)
+    public static ValueBlock createTestBlock(Type arrayType)
     {
         BlockBuilder blockBuilder = arrayType.createBlockBuilder(null, 4);
         arrayType.writeObject(blockBuilder, arrayBlockOf(BIGINT, 1, 2));
         arrayType.writeObject(blockBuilder, arrayBlockOf(BIGINT, 1, 2, 3));
         arrayType.writeObject(blockBuilder, arrayBlockOf(BIGINT, 1, 2, 3));
         arrayType.writeObject(blockBuilder, arrayBlockOf(BIGINT, 100, 200, 300));
-        return blockBuilder.build();
+        return blockBuilder.buildValueBlock();
     }
 
     @Override
@@ -58,6 +55,27 @@ public class TestBigintArrayType
         }
         BIGINT.writeLong(blockBuilder, 1L);
 
-        return blockBuilder.build();
+        return blockBuilder.buildValueBlock();
+    }
+
+    @Test
+    public void testRange()
+    {
+        assertThat(type.getRange())
+                .isEmpty();
+    }
+
+    @Test
+    public void testPreviousValue()
+    {
+        assertThat(type.getPreviousValue(getSampleValue()))
+                .isEmpty();
+    }
+
+    @Test
+    public void testNextValue()
+    {
+        assertThat(type.getNextValue(getSampleValue()))
+                .isEmpty();
     }
 }

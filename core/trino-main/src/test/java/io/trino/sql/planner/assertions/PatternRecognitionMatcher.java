@@ -14,29 +14,26 @@
 package io.trino.sql.planner.assertions;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import io.trino.Session;
 import io.trino.cost.StatsProvider;
 import io.trino.metadata.Metadata;
 import io.trino.spi.type.Type;
-import io.trino.sql.parser.ParsingOptions;
-import io.trino.sql.parser.SqlParser;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
-import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.RowsPerMatch;
+import io.trino.sql.planner.plan.SkipToPosition;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.planner.rowpattern.ExpressionAndValuePointersEquivalence;
-import io.trino.sql.planner.rowpattern.LogicalIndexExtractor;
-import io.trino.sql.planner.rowpattern.LogicalIndexExtractor.ExpressionAndValuePointers;
+import io.trino.sql.planner.rowpattern.ExpressionAndValuePointers;
+import io.trino.sql.planner.rowpattern.ExpressionAndValuePointers.Assignment;
+import io.trino.sql.planner.rowpattern.ValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.sql.planner.rowpattern.ir.IrRowPattern;
-import io.trino.sql.tree.Expression;
-import io.trino.sql.tree.FunctionCall;
-import io.trino.sql.tree.PatternRecognitionRelation.RowsPerMatch;
-import io.trino.sql.tree.SkipTo;
-import io.trino.sql.tree.SymbolReference;
 
-import java.util.AbstractMap;
 import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
@@ -46,49 +43,44 @@ import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.sql.analyzer.ExpressionTreeUtils.extractExpressions;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.planner.assertions.MatchResult.NO_MATCH;
 import static io.trino.sql.planner.assertions.MatchResult.match;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
-import static io.trino.sql.planner.iterative.rule.test.PatternRecognitionBuilder.rewriteIdentifiers;
-import static io.trino.sql.tree.PatternRecognitionRelation.RowsPerMatch.ONE;
-import static io.trino.sql.tree.SkipTo.Position.PAST_LAST;
+import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
+import static io.trino.sql.planner.plan.SkipToPosition.PAST_LAST;
+import static io.trino.type.UnknownType.UNKNOWN;
 import static java.util.Objects.requireNonNull;
 
 public class PatternRecognitionMatcher
         implements Matcher
 {
-    private final Optional<ExpectedValueProvider<WindowNode.Specification>> specification;
-    private final Optional<ExpectedValueProvider<WindowNode.Frame>> frame;
+    private final Optional<ExpectedValueProvider<DataOrganizationSpecification>> specification;
+    private final Optional<WindowNode.Frame> frame;
     private final RowsPerMatch rowsPerMatch;
-    private final Optional<IrLabel> skipToLabel;
-    private final SkipTo.Position skipToPosition;
+    private final Set<IrLabel> skipToLabels;
+    private final SkipToPosition skipToPosition;
     private final boolean initial;
     private final IrRowPattern pattern;
-    private final Map<IrLabel, Set<IrLabel>> subsets;
-    private final Map<IrLabel, String> variableDefinitions;
+    private final Map<IrLabel, ExpressionAndValuePointers> variableDefinitions;
 
     private PatternRecognitionMatcher(
-            Optional<ExpectedValueProvider<WindowNode.Specification>> specification,
-            Optional<ExpectedValueProvider<WindowNode.Frame>> frame,
+            Optional<ExpectedValueProvider<DataOrganizationSpecification>> specification,
+            Optional<WindowNode.Frame> frame,
             RowsPerMatch rowsPerMatch,
-            Optional<IrLabel> skipToLabel,
-            SkipTo.Position skipToPosition,
+            Set<IrLabel> skipToLabels,
+            SkipToPosition skipToPosition,
             boolean initial,
             IrRowPattern pattern,
-            Map<IrLabel, Set<IrLabel>> subsets,
-            Map<IrLabel, String> variableDefinitions)
+            Map<IrLabel, ExpressionAndValuePointers> variableDefinitions)
     {
         this.specification = requireNonNull(specification, "specification is null");
         this.frame = requireNonNull(frame, "frame is null");
         this.rowsPerMatch = requireNonNull(rowsPerMatch, "rowsPerMatch is null");
-        this.skipToLabel = requireNonNull(skipToLabel, "skipToLabel is null");
+        this.skipToLabels = ImmutableSet.copyOf(skipToLabels);
         this.skipToPosition = requireNonNull(skipToPosition, "skipToPosition is null");
         this.initial = initial;
         this.pattern = requireNonNull(pattern, "pattern is null");
-        this.subsets = requireNonNull(subsets, "subsets is null");
         this.variableDefinitions = requireNonNull(variableDefinitions, "variableDefinitions is null");
     }
 
@@ -114,7 +106,7 @@ public class PatternRecognitionMatcher
             if (patternRecognitionNode.getCommonBaseFrame().isEmpty()) {
                 return NO_MATCH;
             }
-            if (!frame.get().getExpectedValue(symbolAliases).equals(patternRecognitionNode.getCommonBaseFrame().get())) {
+            if (!WindowFrameMatcher.matches(frame.get(), patternRecognitionNode.getCommonBaseFrame().get(), symbolAliases)) {
                 return NO_MATCH;
             }
         }
@@ -123,7 +115,7 @@ public class PatternRecognitionMatcher
             return NO_MATCH;
         }
 
-        if (!skipToLabel.equals(patternRecognitionNode.getSkipToLabel())) {
+        if (!skipToLabels.equals(patternRecognitionNode.getSkipToLabels())) {
             return NO_MATCH;
         }
 
@@ -139,39 +131,23 @@ public class PatternRecognitionMatcher
             return NO_MATCH;
         }
 
-        if (!subsets.equals(patternRecognitionNode.getSubsets())) {
-            return NO_MATCH;
-        }
-
         if (variableDefinitions.size() != patternRecognitionNode.getVariableDefinitions().size()) {
             return NO_MATCH;
         }
 
-        for (Map.Entry<IrLabel, String> entry : variableDefinitions.entrySet()) {
+        for (Map.Entry<IrLabel, ExpressionAndValuePointers> entry : variableDefinitions.entrySet()) {
             IrLabel name = entry.getKey();
             ExpressionAndValuePointers actual = patternRecognitionNode.getVariableDefinitions().get(name);
             if (actual == null) {
                 return NO_MATCH;
             }
-            ExpressionAndValuePointers rewritten = rewrite(entry.getValue(), subsets);
-            ExpressionVerifier verifier = new ExpressionVerifier(symbolAliases);
-            if (!ExpressionAndValuePointersEquivalence.equivalent(
-                    actual,
-                    rewritten,
-                    (actualSymbol, expectedSymbol) -> verifier.process(actualSymbol.toSymbolReference(), expectedSymbol.toSymbolReference()))) {
+
+            if (!ExpressionAndValuePointersMatcher.matches(entry.getValue(), actual, symbolAliases)) {
                 return NO_MATCH;
             }
         }
 
         return match();
-    }
-
-    static ExpressionAndValuePointers rewrite(String definition, Map<IrLabel, Set<IrLabel>> subsets)
-    {
-        Expression expression = rewriteIdentifiers(new SqlParser().createExpression(definition, new ParsingOptions()));
-        Map<Symbol, Type> types = extractExpressions(ImmutableList.of(expression), SymbolReference.class).stream()
-                .collect(toImmutableMap(Symbol::from, reference -> BIGINT));
-        return LogicalIndexExtractor.rewrite(expression, subsets, new SymbolAllocator(types));
     }
 
     @Override
@@ -182,11 +158,10 @@ public class PatternRecognitionMatcher
                 .add("specification", specification.orElse(null))
                 .add("frame", frame.orElse(null))
                 .add("rowsPerMatch", rowsPerMatch)
-                .add("skipToLabel", skipToLabel.orElse(null))
+                .add("skipToLabels", skipToLabels)
                 .add("skipToPosition", skipToPosition)
                 .add("initial", initial)
                 .add("pattern", pattern)
-                .add("subsets", subsets)
                 .add("variableDefinitions", variableDefinitions)
                 .toString();
     }
@@ -194,87 +169,120 @@ public class PatternRecognitionMatcher
     public static class Builder
     {
         private final PlanMatchPattern source;
-        private Optional<ExpectedValueProvider<WindowNode.Specification>> specification = Optional.empty();
+        private Optional<ExpectedValueProvider<DataOrganizationSpecification>> specification = Optional.empty();
         private final List<AliasMatcher> windowFunctionMatchers = new LinkedList<>();
-        private final Map<String, Map.Entry<String, Type>> measures = new HashMap<>();
-        private Optional<ExpectedValueProvider<WindowNode.Frame>> frame = Optional.empty();
+        private final Map<String, TypedExpressionAndPointers> measures = new HashMap<>();
+        private Optional<WindowNode.Frame> frame = Optional.empty();
         private RowsPerMatch rowsPerMatch = ONE;
-        private Optional<IrLabel> skipToLabel = Optional.empty();
-        private SkipTo.Position skipToPosition = PAST_LAST;
+        private Set<IrLabel> skipToLabels = ImmutableSet.of();
+        private SkipToPosition skipToPosition = PAST_LAST;
         private boolean initial = true;
         private IrRowPattern pattern;
         private final Map<IrLabel, Set<IrLabel>> subsets = new HashMap<>();
-        private final Map<IrLabel, String> variableDefinitions = new HashMap<>();
+        private final Map<IrLabel, ExpressionAndValuePointers> variableDefinitions = new HashMap<>();
 
         Builder(PlanMatchPattern source)
         {
             this.source = requireNonNull(source, "source is null");
         }
 
-        public Builder specification(ExpectedValueProvider<WindowNode.Specification> specification)
+        @CanIgnoreReturnValue
+        public Builder specification(ExpectedValueProvider<DataOrganizationSpecification> specification)
         {
             this.specification = Optional.of(specification);
             return this;
         }
 
-        public Builder addFunction(String outputAlias, ExpectedValueProvider<FunctionCall> functionCall)
+        @CanIgnoreReturnValue
+        public Builder addFunction(String outputAlias, ExpectedValueProvider<WindowFunction> functionCall)
         {
-            windowFunctionMatchers.add(new AliasMatcher(Optional.of(outputAlias), new WindowFunctionMatcher(functionCall, Optional.empty(), Optional.empty())));
+            windowFunctionMatchers.add(new AliasMatcher(Optional.of(outputAlias), new WindowFunctionMatcher(functionCall)));
             return this;
         }
 
-        public Builder addMeasure(String outputAlias, String expression, Type type)
+        @CanIgnoreReturnValue
+        public Builder addMeasure(String outputAlias, Expression expression, Type type)
         {
-            measures.put(outputAlias, new AbstractMap.SimpleEntry<>(expression, type));
+            measures.put(outputAlias, new TypedExpressionAndPointers(new ExpressionAndValuePointers(expression, ImmutableList.of()), type));
             return this;
         }
 
-        public Builder frame(ExpectedValueProvider<WindowNode.Frame> frame)
+        @CanIgnoreReturnValue
+        public Builder addMeasure(String outputAlias, Expression expression, Map<String, ValuePointer> pointers, Type type)
+        {
+            List<Assignment> assignments = pointers.entrySet().stream()
+                    .map(entry -> new Assignment(new Symbol(UNKNOWN, entry.getKey()), entry.getValue()))
+                    .toList();
+
+            measures.put(outputAlias, new TypedExpressionAndPointers(new ExpressionAndValuePointers(expression, assignments), type));
+            return this;
+        }
+
+        @CanIgnoreReturnValue
+        public Builder frame(WindowNode.Frame frame)
         {
             this.frame = Optional.of(frame);
             return this;
         }
 
+        @CanIgnoreReturnValue
         public Builder rowsPerMatch(RowsPerMatch rowsPerMatch)
         {
             this.rowsPerMatch = rowsPerMatch;
             return this;
         }
 
-        public Builder skipTo(SkipTo.Position position, IrLabel label)
+        @CanIgnoreReturnValue
+        public Builder skipTo(SkipToPosition position, IrLabel label)
         {
-            this.skipToLabel = Optional.of(label);
+            this.skipToLabels = ImmutableSet.of(label);
             this.skipToPosition = position;
             return this;
         }
 
-        public Builder skipTo(SkipTo.Position position)
+        @CanIgnoreReturnValue
+        public Builder skipTo(SkipToPosition position)
         {
             this.skipToPosition = position;
             return this;
         }
 
+        @CanIgnoreReturnValue
         public Builder seek()
         {
             this.initial = false;
             return this;
         }
 
+        @CanIgnoreReturnValue
         public Builder pattern(IrRowPattern pattern)
         {
             this.pattern = pattern;
             return this;
         }
 
+        @CanIgnoreReturnValue
         public Builder addSubset(IrLabel name, Set<IrLabel> elements)
         {
             subsets.put(name, elements);
             return this;
         }
 
-        public Builder addVariableDefinition(IrLabel name, String expression)
+        @CanIgnoreReturnValue
+        public Builder addVariableDefinition(IrLabel name, Expression expression)
         {
-            this.variableDefinitions.put(name, expression);
+            this.variableDefinitions.put(name, new ExpressionAndValuePointers(expression, ImmutableList.of()));
+            return this;
+        }
+
+        @CanIgnoreReturnValue
+        public Builder addVariableDefinition(IrLabel name, Expression expression, Map<String, ValuePointer> pointers)
+        {
+            List<ExpressionAndValuePointers.Assignment> assignments = pointers.entrySet().stream()
+                    .map(entry -> new Assignment(new Symbol(BOOLEAN, entry.getKey()), entry.getValue()))
+                    .toList();
+
+            this.variableDefinitions.put(name, new ExpressionAndValuePointers(expression, assignments));
             return this;
         }
 
@@ -285,21 +293,22 @@ public class PatternRecognitionMatcher
                             specification,
                             frame,
                             rowsPerMatch,
-                            skipToLabel,
+                            skipToLabels,
                             skipToPosition,
                             initial,
                             pattern,
-                            subsets,
                             variableDefinitions));
             windowFunctionMatchers.forEach(result::with);
             measures.entrySet().stream()
                     .map(entry -> {
                         String name = entry.getKey();
-                        Map.Entry<String, Type> definition = entry.getValue();
-                        return new AliasMatcher(Optional.of(name), new MeasureMatcher(definition.getKey(), subsets, definition.getValue()));
+                        TypedExpressionAndPointers value = entry.getValue();
+                        return new AliasMatcher(Optional.of(name), new MeasureMatcher(value.expression(), subsets, value.type()));
                     })
                     .forEach(result::with);
             return result;
         }
     }
+
+    record TypedExpressionAndPointers(ExpressionAndValuePointers expression, Type type) {}
 }

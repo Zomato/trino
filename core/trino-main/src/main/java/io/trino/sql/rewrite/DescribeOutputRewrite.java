@@ -14,21 +14,20 @@
 package io.trino.sql.rewrite;
 
 import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
 import io.trino.Session;
-import io.trino.cost.StatsCalculator;
+import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
-import io.trino.metadata.Metadata;
 import io.trino.metadata.QualifiedObjectName;
-import io.trino.security.AccessControl;
-import io.trino.spi.security.GroupProvider;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.sql.analyzer.Analysis;
 import io.trino.sql.analyzer.Analyzer;
+import io.trino.sql.analyzer.AnalyzerFactory;
 import io.trino.sql.analyzer.Field;
-import io.trino.sql.analyzer.QueryExplainer;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.AstVisitor;
 import io.trino.sql.tree.BooleanLiteral;
+import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.DescribeOutput;
 import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.Limit;
@@ -37,6 +36,7 @@ import io.trino.sql.tree.Node;
 import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.NullLiteral;
 import io.trino.sql.tree.Parameter;
+import io.trino.sql.tree.Query;
 import io.trino.sql.tree.Row;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.StringLiteral;
@@ -46,7 +46,9 @@ import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.SystemSessionProperties.isOmitDateTimeTypePrecision;
-import static io.trino.sql.ParsingUtil.createParsingOptions;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.QueryUtil.aliased;
 import static io.trino.sql.QueryUtil.identifier;
 import static io.trino.sql.QueryUtil.row;
@@ -54,83 +56,93 @@ import static io.trino.sql.QueryUtil.selectList;
 import static io.trino.sql.QueryUtil.simpleQuery;
 import static io.trino.sql.QueryUtil.values;
 import static io.trino.sql.analyzer.QueryType.DESCRIBE;
+import static io.trino.sql.analyzer.TypeSignatureTranslator.toSqlType;
 import static io.trino.type.TypeUtils.getDisplayLabel;
 import static java.util.Objects.requireNonNull;
 
-final class DescribeOutputRewrite
+public final class DescribeOutputRewrite
         implements StatementRewrite.Rewrite
 {
+    private final SqlParser parser;
+
+    @Inject
+    public DescribeOutputRewrite(SqlParser parser)
+    {
+        this.parser = requireNonNull(parser, "parser is null");
+    }
+
     @Override
     public Statement rewrite(
+            AnalyzerFactory analyzerFactory,
             Session session,
-            Metadata metadata,
-            SqlParser parser,
-            Optional<QueryExplainer> queryExplainer,
             Statement node,
             List<Expression> parameters,
             Map<NodeRef<Parameter>, Expression> parameterLookup,
-            GroupProvider groupProvider,
-            AccessControl accessControl,
             WarningCollector warningCollector,
-            StatsCalculator statsCalculator)
+            PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
-        return (Statement) new Visitor(session, parser, metadata, queryExplainer, parameters, parameterLookup, groupProvider, accessControl, warningCollector, statsCalculator).process(node, null);
+        return (Statement) new Visitor(session, parser, analyzerFactory, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector).process(node, null);
     }
 
     private static final class Visitor
             extends AstVisitor<Node, Void>
     {
+        private static final Query EMPTY_OUTPUT = createDesctibeOutputQuery(
+                new Row[] {row(
+                        new Cast(new NullLiteral(), toSqlType(VARCHAR)),
+                        new Cast(new NullLiteral(), toSqlType(VARCHAR)),
+                        new Cast(new NullLiteral(), toSqlType(VARCHAR)),
+                        new Cast(new NullLiteral(), toSqlType(VARCHAR)),
+                        new Cast(new NullLiteral(), toSqlType(VARCHAR)),
+                        new Cast(new NullLiteral(), toSqlType(BIGINT)),
+                        new Cast(new NullLiteral(), toSqlType(BOOLEAN)))},
+                Optional.of(new Limit(new LongLiteral("0"))));
+
         private final Session session;
         private final SqlParser parser;
-        private final Metadata metadata;
-        private final Optional<QueryExplainer> queryExplainer;
+        private final AnalyzerFactory analyzerFactory;
         private final List<Expression> parameters;
         private final Map<NodeRef<Parameter>, Expression> parameterLookup;
-        private final GroupProvider groupProvider;
-        private final AccessControl accessControl;
         private final WarningCollector warningCollector;
-        private final StatsCalculator statsCalculator;
+        private final PlanOptimizersStatsCollector planOptimizersStatsCollector;
 
         public Visitor(
                 Session session,
                 SqlParser parser,
-                Metadata metadata,
-                Optional<QueryExplainer> queryExplainer,
+                AnalyzerFactory analyzerFactory,
                 List<Expression> parameters,
                 Map<NodeRef<Parameter>, Expression> parameterLookup,
-                GroupProvider groupProvider,
-                AccessControl accessControl,
                 WarningCollector warningCollector,
-                StatsCalculator statsCalculator)
+                PlanOptimizersStatsCollector planOptimizersStatsCollector)
         {
             this.session = requireNonNull(session, "session is null");
-            this.parser = parser;
-            this.metadata = metadata;
-            this.queryExplainer = queryExplainer;
+            this.parser = requireNonNull(parser, "parser is null");
+            this.analyzerFactory = analyzerFactory;
             this.parameters = parameters;
             this.parameterLookup = parameterLookup;
-            this.groupProvider = requireNonNull(groupProvider, "groupProvider is null");
-            this.accessControl = accessControl;
             this.warningCollector = requireNonNull(warningCollector, "warningCollector is null");
-            this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
+            this.planOptimizersStatsCollector = requireNonNull(planOptimizersStatsCollector, "planOptimizersStatsCollector is null");
         }
 
         @Override
         protected Node visitDescribeOutput(DescribeOutput node, Void context)
         {
             String sqlString = session.getPreparedStatement(node.getName().getValue());
-            Statement statement = parser.createStatement(sqlString, createParsingOptions(session));
+            Statement statement = parser.createStatement(sqlString);
 
-            Analyzer analyzer = new Analyzer(session, metadata, parser, groupProvider, accessControl, queryExplainer, parameters, parameterLookup, warningCollector, statsCalculator);
+            Analyzer analyzer = analyzerFactory.createAnalyzer(session, parameters, parameterLookup, warningCollector, planOptimizersStatsCollector);
             Analysis analysis = analyzer.analyze(statement, DESCRIBE);
 
             Optional<Node> limit = Optional.empty();
             Row[] rows = analysis.getRootScope().getRelationType().getVisibleFields().stream().map(field -> createDescribeOutputRow(field, analysis)).toArray(Row[]::new);
             if (rows.length == 0) {
-                NullLiteral nullLiteral = new NullLiteral();
-                rows = new Row[] {row(nullLiteral, nullLiteral, nullLiteral, nullLiteral, nullLiteral, nullLiteral, nullLiteral)};
-                limit = Optional.of(new Limit(new LongLiteral("0")));
+                return EMPTY_OUTPUT;
             }
+            return createDesctibeOutputQuery(rows, limit);
+        }
+
+        private static Query createDesctibeOutputQuery(Row[] rows, Optional<Node> limit)
+        {
             return simpleQuery(
                     selectList(
                             identifier("Column Name"),
@@ -172,9 +184,9 @@ final class DescribeOutputRewrite
 
             return row(
                     new StringLiteral(columnName),
-                    new StringLiteral(originTable.map(QualifiedObjectName::getCatalogName).orElse("")),
-                    new StringLiteral(originTable.map(QualifiedObjectName::getSchemaName).orElse("")),
-                    new StringLiteral(originTable.map(QualifiedObjectName::getObjectName).orElse("")),
+                    new StringLiteral(originTable.map(QualifiedObjectName::catalogName).orElse("")),
+                    new StringLiteral(originTable.map(QualifiedObjectName::schemaName).orElse("")),
+                    new StringLiteral(originTable.map(QualifiedObjectName::objectName).orElse("")),
                     new StringLiteral(getDisplayLabel(field.getType(), isOmitDateTimeTypePrecision(session))),
                     typeSize,
                     new BooleanLiteral(String.valueOf(field.isAliased())));

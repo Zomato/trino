@@ -14,6 +14,7 @@
 package io.trino.plugin.atop;
 
 import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
 import io.trino.plugin.atop.AtopTable.AtopColumn;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -25,8 +26,6 @@ import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
-
-import javax.inject.Inject;
 
 import java.time.ZonedDateTime;
 import java.util.List;
@@ -46,7 +45,7 @@ public final class AtopPageSourceProvider
     @Inject
     public AtopPageSourceProvider(AtopConnectorConfig config, AtopFactory atopFactory, TypeManager typeManager)
     {
-        readerPermits = new Semaphore(requireNonNull(config, "config is null").getConcurrentReadersPerNode());
+        readerPermits = new Semaphore(config.getConcurrentReadersPerNode());
         this.atopFactory = requireNonNull(atopFactory, "atopFactory is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
     }
@@ -68,13 +67,13 @@ public final class AtopPageSourceProvider
 
         for (ColumnHandle column : columns) {
             AtopColumnHandle atopColumnHandle = (AtopColumnHandle) column;
-            AtopColumn atopColumn = tableHandle.getTable().getColumn(atopColumnHandle.getName());
+            AtopColumn atopColumn = tableHandle.table().getColumn(atopColumnHandle.name());
             atopColumns.add(atopColumn);
             types.add(typeManager.getType(atopColumn.getType()));
         }
 
         ZonedDateTime date = atopSplit.getDate();
         checkArgument(date.equals(date.withHour(0).withMinute(0).withSecond(0).withNano(0)), "Expected date to be at beginning of day");
-        return new AtopPageSource(readerPermits, atopFactory, session, utf8Slice(atopSplit.getHost().getHostText()), tableHandle.getTable(), date, atopColumns.build(), types.build());
+        return new AtopPageSource(readerPermits, atopFactory, session, utf8Slice(atopSplit.getHost().getHostText()), tableHandle.table(), date, atopColumns.build(), types.build());
     }
 }

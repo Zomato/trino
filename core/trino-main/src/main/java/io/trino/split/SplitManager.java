@@ -13,95 +13,130 @@
  */
 package io.trino.split;
 
+import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Context;
 import io.trino.Session;
-import io.trino.connector.CatalogName;
+import io.trino.connector.CatalogServiceProvider;
 import io.trino.execution.QueryManagerConfig;
-import io.trino.metadata.Metadata;
+import io.trino.metadata.TableFunctionHandle;
 import io.trino.metadata.TableHandle;
+import io.trino.spi.connector.CatalogHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplitManager;
-import io.trino.spi.connector.ConnectorSplitManager.SplitSchedulingStrategy;
 import io.trino.spi.connector.ConnectorSplitSource;
-import io.trino.spi.connector.ConnectorTableLayoutHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
-
-import javax.inject.Inject;
+import io.trino.tracing.TrinoAttributes;
+import jakarta.annotation.PreDestroy;
 
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkState;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.SystemSessionProperties.isAllowPushdownIntoConnectors;
+import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 
 public class SplitManager
 {
-    private final ConcurrentMap<CatalogName, ConnectorSplitManager> splitManagers = new ConcurrentHashMap<>();
+    private final CatalogServiceProvider<ConnectorSplitManager> splitManagerProvider;
+    private final Tracer tracer;
     private final int minScheduleSplitBatchSize;
-
-    // NOTE: This only used for filling in the table layout if none is present by the time we
-    // get splits. DO NOT USE IT FOR ANY OTHER PURPOSE, as it will be removed once table layouts
-    // are gone entirely
-    private final Metadata metadata;
+    private final ExecutorService executorService;
+    private final Executor executor;
 
     @Inject
-    public SplitManager(QueryManagerConfig config, Metadata metadata)
+    public SplitManager(CatalogServiceProvider<ConnectorSplitManager> splitManagerProvider, Tracer tracer, QueryManagerConfig config)
     {
+        this.splitManagerProvider = requireNonNull(splitManagerProvider, "splitManagerProvider is null");
+        this.tracer = requireNonNull(tracer, "tracer is null");
         this.minScheduleSplitBatchSize = config.getMinScheduleSplitBatchSize();
-        this.metadata = metadata;
+        this.executorService = newCachedThreadPool(daemonThreadsNamed("splits-manager-callback-%s"));
+        this.executor = new BoundedExecutor(executorService, config.getMaxSplitManagerCallbackThreads());
     }
 
-    public void addConnectorSplitManager(CatalogName catalogName, ConnectorSplitManager connectorSplitManager)
+    @PreDestroy
+    public void shutdown()
     {
-        requireNonNull(catalogName, "catalogName is null");
-        requireNonNull(connectorSplitManager, "connectorSplitManager is null");
-        checkState(splitManagers.putIfAbsent(catalogName, connectorSplitManager) == null, "SplitManager for connector '%s' is already registered", catalogName);
+        executorService.shutdown();
     }
 
-    public void removeConnectorSplitManager(CatalogName catalogName)
+    public SplitSource getSplits(
+            Session session,
+            Span parentSpan,
+            TableHandle table,
+            DynamicFilter dynamicFilter,
+            Constraint constraint)
     {
-        splitManagers.remove(catalogName);
-    }
+        CatalogHandle catalogHandle = table.catalogHandle();
+        ConnectorSplitManager splitManager = splitManagerProvider.getService(catalogHandle);
+        if (!isAllowPushdownIntoConnectors(session)) {
+            dynamicFilter = DynamicFilter.EMPTY;
+        }
 
-    public SplitSource getSplits(Session session, TableHandle table, SplitSchedulingStrategy splitSchedulingStrategy, DynamicFilter dynamicFilter)
-    {
-        CatalogName catalogName = table.getCatalogName();
-        ConnectorSplitManager splitManager = getConnectorSplitManager(catalogName);
-
-        ConnectorSession connectorSession = session.toConnectorSession(catalogName);
+        ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
 
         ConnectorSplitSource source;
-        if (metadata.usesLegacyTableLayouts(session, table)) {
-            ConnectorTableLayoutHandle layout = table.getLayout()
-                    .orElseGet(() -> metadata.getLayout(session, table, Constraint.alwaysTrue(), Optional.empty())
-                            .get()
-                            .getNewTableHandle()
-                            .getLayout().get());
+        try (var ignore = scopedSpan(tracer.spanBuilder("SplitManager.getSplits")
+                .setParent(Context.current().with(parentSpan))
+                .setAttribute(TrinoAttributes.TABLE, table.connectorHandle().toString())
+                .startSpan())) {
+            source = splitManager.getSplits(
+                    table.transaction(),
+                    connectorSession,
+                    table.connectorHandle(),
+                    dynamicFilter,
+                    constraint);
+        }
 
-            source = splitManager.getSplits(table.getTransaction(), connectorSession, layout, splitSchedulingStrategy);
+        SplitSource splitSource = new ConnectorAwareSplitSource(catalogHandle, source);
+
+        Span span = splitSourceSpan(parentSpan, catalogHandle);
+
+        if (minScheduleSplitBatchSize > 1) {
+            splitSource = new TracingSplitSource(splitSource, tracer, Optional.empty(), "split-batch");
+            splitSource = new BufferingSplitSource(splitSource, executor, minScheduleSplitBatchSize);
+            splitSource = new TracingSplitSource(splitSource, tracer, Optional.of(span), "split-buffer");
         }
         else {
-            source = splitManager.getSplits(
-                    table.getTransaction(),
-                    connectorSession,
-                    table.getConnectorHandle(),
-                    splitSchedulingStrategy,
-                    dynamicFilter);
+            splitSource = new TracingSplitSource(splitSource, tracer, Optional.of(span), "split-batch");
         }
 
-        SplitSource splitSource = new ConnectorAwareSplitSource(catalogName, source);
-        if (minScheduleSplitBatchSize > 1) {
-            splitSource = new BufferingSplitSource(splitSource, minScheduleSplitBatchSize);
-        }
         return splitSource;
     }
 
-    private ConnectorSplitManager getConnectorSplitManager(CatalogName catalogName)
+    public SplitSource getSplits(Session session, Span parentSpan, TableFunctionHandle function)
     {
-        ConnectorSplitManager result = splitManagers.get(catalogName);
-        checkArgument(result != null, "No split manager for connector '%s'", catalogName);
-        return result;
+        CatalogHandle catalogHandle = function.catalogHandle();
+        ConnectorSplitManager splitManager = splitManagerProvider.getService(catalogHandle);
+
+        ConnectorSplitSource source;
+        try (var ignore = scopedSpan(tracer.spanBuilder("SplitManager.getSplits")
+                .setParent(Context.current().with(parentSpan))
+                .setAttribute(TrinoAttributes.FUNCTION, function.functionHandle().toString())
+                .startSpan())) {
+            source = splitManager.getSplits(
+                    function.transactionHandle(),
+                    session.toConnectorSession(catalogHandle),
+                    function.functionHandle());
+        }
+
+        SplitSource splitSource = new ConnectorAwareSplitSource(catalogHandle, source);
+
+        Span span = splitSourceSpan(parentSpan, catalogHandle);
+        return new TracingSplitSource(splitSource, tracer, Optional.of(span), "split-buffer");
+    }
+
+    private Span splitSourceSpan(Span parentSpan, CatalogHandle catalogHandle)
+    {
+        return tracer.spanBuilder("split-source")
+                .setParent(Context.current().with(parentSpan))
+                .setAttribute(TrinoAttributes.CATALOG, catalogHandle.getCatalogName().toString())
+                .startSpan();
     }
 }

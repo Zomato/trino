@@ -16,60 +16,72 @@ package io.trino.sql.rewrite;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSortedMap;
-import com.google.common.collect.Lists;
-import com.google.common.primitives.Primitives;
+import com.google.common.collect.Multimap;
+import com.google.common.collect.Multimaps;
+import com.google.inject.Inject;
 import io.trino.Session;
-import io.trino.connector.CatalogName;
-import io.trino.cost.StatsCalculator;
+import io.trino.execution.querystats.PlanOptimizersStatsCollector;
 import io.trino.execution.warnings.WarningCollector;
-import io.trino.metadata.FunctionKind;
-import io.trino.metadata.FunctionMetadata;
+import io.trino.metadata.CatalogInfo;
+import io.trino.metadata.ColumnPropertyManager;
+import io.trino.metadata.MaterializedViewDefinition;
+import io.trino.metadata.MaterializedViewPropertyManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.MetadataUtil;
 import io.trino.metadata.QualifiedObjectName;
 import io.trino.metadata.RedirectionAwareTableHandle;
+import io.trino.metadata.SchemaPropertyManager;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.metadata.SessionPropertyManager.SessionPropertyValue;
 import io.trino.metadata.TableHandle;
+import io.trino.metadata.TablePropertyManager;
+import io.trino.metadata.ViewDefinition;
+import io.trino.metadata.ViewPropertyManager;
 import io.trino.security.AccessControl;
-import io.trino.spi.StandardErrorCode;
-import io.trino.spi.TrinoException;
+import io.trino.spi.connector.CatalogHandle;
 import io.trino.spi.connector.CatalogSchemaName;
-import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
 import io.trino.spi.connector.ConnectorTableMetadata;
-import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.security.GroupProvider;
+import io.trino.spi.function.FunctionKind;
+import io.trino.spi.function.FunctionMetadata;
+import io.trino.spi.function.LanguageFunction;
+import io.trino.spi.function.SchemaFunctionName;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.PropertyMetadata;
-import io.trino.sql.analyzer.QueryExplainer;
+import io.trino.spi.type.Type;
+import io.trino.sql.SqlEnvironmentConfig;
+import io.trino.sql.analyzer.AnalyzerFactory;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.tree.AllColumns;
-import io.trino.sql.tree.ArrayConstructor;
 import io.trino.sql.tree.AstVisitor;
 import io.trino.sql.tree.BooleanLiteral;
+import io.trino.sql.tree.Cast;
 import io.trino.sql.tree.ColumnDefinition;
 import io.trino.sql.tree.CreateMaterializedView;
 import io.trino.sql.tree.CreateSchema;
 import io.trino.sql.tree.CreateTable;
 import io.trino.sql.tree.CreateView;
-import io.trino.sql.tree.DoubleLiteral;
 import io.trino.sql.tree.Explain;
 import io.trino.sql.tree.ExplainAnalyze;
 import io.trino.sql.tree.Expression;
+import io.trino.sql.tree.GrantObject;
 import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.LikePredicate;
-import io.trino.sql.tree.LongLiteral;
 import io.trino.sql.tree.Node;
 import io.trino.sql.tree.NodeRef;
+import io.trino.sql.tree.NullLiteral;
 import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.PrincipalSpecification;
 import io.trino.sql.tree.Property;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.Query;
+import io.trino.sql.tree.QuerySpecification;
 import io.trino.sql.tree.Relation;
+import io.trino.sql.tree.Row;
+import io.trino.sql.tree.SelectItem;
 import io.trino.sql.tree.ShowCatalogs;
 import io.trino.sql.tree.ShowColumns;
 import io.trino.sql.tree.ShowCreate;
@@ -80,18 +92,18 @@ import io.trino.sql.tree.ShowRoles;
 import io.trino.sql.tree.ShowSchemas;
 import io.trino.sql.tree.ShowSession;
 import io.trino.sql.tree.ShowTables;
+import io.trino.sql.tree.SingleColumn;
 import io.trino.sql.tree.SortItem;
 import io.trino.sql.tree.Statement;
 import io.trino.sql.tree.StringLiteral;
 import io.trino.sql.tree.TableElement;
 import io.trino.sql.tree.Values;
 
-import java.util.Collections;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.SortedMap;
 
 import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -99,34 +111,40 @@ import static io.trino.connector.informationschema.InformationSchemaTable.COLUMN
 import static io.trino.connector.informationschema.InformationSchemaTable.SCHEMATA;
 import static io.trino.connector.informationschema.InformationSchemaTable.TABLES;
 import static io.trino.connector.informationschema.InformationSchemaTable.TABLE_PRIVILEGES;
+import static io.trino.execution.CreateFunctionTask.defaultFunctionSchema;
+import static io.trino.execution.CreateFunctionTask.qualifiedFunctionName;
+import static io.trino.metadata.MetadataListing.listCatalogNames;
 import static io.trino.metadata.MetadataListing.listCatalogs;
 import static io.trino.metadata.MetadataListing.listSchemas;
 import static io.trino.metadata.MetadataUtil.createCatalogSchemaName;
 import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
 import static io.trino.metadata.MetadataUtil.getRequiredCatalogHandle;
 import static io.trino.metadata.MetadataUtil.processRoleCommandCatalog;
+import static io.trino.metadata.PropertyUtil.toSqlProperties;
 import static io.trino.spi.StandardErrorCode.CATALOG_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.INVALID_COLUMN_PROPERTY;
 import static io.trino.spi.StandardErrorCode.INVALID_MATERIALIZED_VIEW_PROPERTY;
 import static io.trino.spi.StandardErrorCode.INVALID_SCHEMA_PROPERTY;
 import static io.trino.spi.StandardErrorCode.INVALID_TABLE_PROPERTY;
 import static io.trino.spi.StandardErrorCode.INVALID_VIEW;
+import static io.trino.spi.StandardErrorCode.INVALID_VIEW_PROPERTY;
 import static io.trino.spi.StandardErrorCode.MISSING_CATALOG_NAME;
+import static io.trino.spi.StandardErrorCode.NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.SCHEMA_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
-import static io.trino.sql.ExpressionUtils.combineConjuncts;
-import static io.trino.sql.ParsingUtil.createParsingOptions;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.QueryUtil.aliased;
 import static io.trino.sql.QueryUtil.aliasedName;
 import static io.trino.sql.QueryUtil.aliasedNullToEmpty;
 import static io.trino.sql.QueryUtil.ascending;
-import static io.trino.sql.QueryUtil.emptyQuery;
 import static io.trino.sql.QueryUtil.equal;
 import static io.trino.sql.QueryUtil.functionCall;
 import static io.trino.sql.QueryUtil.identifier;
 import static io.trino.sql.QueryUtil.logicalAnd;
 import static io.trino.sql.QueryUtil.ordering;
+import static io.trino.sql.QueryUtil.query;
 import static io.trino.sql.QueryUtil.row;
 import static io.trino.sql.QueryUtil.selectAll;
 import static io.trino.sql.QueryUtil.selectList;
@@ -141,49 +159,71 @@ import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
 import static io.trino.sql.tree.CreateView.Security.DEFINER;
 import static io.trino.sql.tree.CreateView.Security.INVOKER;
 import static io.trino.sql.tree.LogicalExpression.and;
-import static io.trino.sql.tree.ShowCreate.Type.MATERIALIZED_VIEW;
-import static io.trino.sql.tree.ShowCreate.Type.SCHEMA;
-import static io.trino.sql.tree.ShowCreate.Type.TABLE;
-import static io.trino.sql.tree.ShowCreate.Type.VIEW;
-import static java.lang.String.format;
+import static io.trino.sql.tree.SaveMode.FAIL;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 
-final class ShowQueriesRewrite
+public final class ShowQueriesRewrite
         implements StatementRewrite.Rewrite
 {
-    @Override
-    public Statement rewrite(
-            Session session,
+    private final Metadata metadata;
+    private final SqlParser parser;
+    private final AccessControl accessControl;
+    private final SessionPropertyManager sessionPropertyManager;
+    private final SchemaPropertyManager schemaPropertyManager;
+    private final ColumnPropertyManager columnPropertyManager;
+    private final TablePropertyManager tablePropertyManager;
+    private final ViewPropertyManager viewPropertyManager;
+    private final MaterializedViewPropertyManager materializedViewPropertyManager;
+    private final Optional<CatalogSchemaName> functionSchema;
+
+    @Inject
+    public ShowQueriesRewrite(
+            SqlEnvironmentConfig sqlEnvironmentConfig,
             Metadata metadata,
             SqlParser parser,
-            Optional<QueryExplainer> queryExplainer,
+            AccessControl accessControl,
+            SessionPropertyManager sessionPropertyManager,
+            SchemaPropertyManager schemaPropertyManager,
+            ColumnPropertyManager columnPropertyManager,
+            TablePropertyManager tablePropertyManager,
+            ViewPropertyManager viewPropertyManager,
+            MaterializedViewPropertyManager materializedViewPropertyManager)
+    {
+        this.metadata = requireNonNull(metadata, "metadata is null");
+        this.parser = requireNonNull(parser, "parser is null");
+        this.accessControl = requireNonNull(accessControl, "accessControl is null");
+        this.sessionPropertyManager = requireNonNull(sessionPropertyManager, "sessionPropertyManager is null");
+        this.schemaPropertyManager = requireNonNull(schemaPropertyManager, "schemaPropertyManager is null");
+        this.columnPropertyManager = requireNonNull(columnPropertyManager, "columnPropertyManager is null");
+        this.tablePropertyManager = requireNonNull(tablePropertyManager, "tablePropertyManager is null");
+        this.viewPropertyManager = requireNonNull(viewPropertyManager, "viewPropertyManager is null");
+        this.materializedViewPropertyManager = requireNonNull(materializedViewPropertyManager, "materializedViewPropertyManager is null");
+        this.functionSchema = defaultFunctionSchema(sqlEnvironmentConfig);
+    }
+
+    @Override
+    public Statement rewrite(
+            AnalyzerFactory analyzerFactory,
+            Session session,
             Statement node,
             List<Expression> parameters,
             Map<NodeRef<Parameter>, Expression> parameterLookup,
-            GroupProvider groupProvider,
-            AccessControl accessControl,
-            WarningCollector warningCollector,
-            StatsCalculator statsCalculator)
+            WarningCollector warningCollector, PlanOptimizersStatsCollector planOptimizersStatsCollector)
     {
-        return (Statement) new Visitor(metadata, parser, session, accessControl).process(node, null);
+        Visitor visitor = new Visitor(session);
+        return (Statement) visitor.process(node, null);
     }
 
-    private static class Visitor
+    private class Visitor
             extends AstVisitor<Node, Void>
     {
-        private final Metadata metadata;
         private final Session session;
-        private final SqlParser sqlParser;
-        private final AccessControl accessControl;
 
-        public Visitor(Metadata metadata, SqlParser sqlParser, Session session, AccessControl accessControl)
+        public Visitor(Session session)
         {
-            this.metadata = requireNonNull(metadata, "metadata is null");
-            this.sqlParser = requireNonNull(sqlParser, "sqlParser is null");
             this.session = requireNonNull(session, "session is null");
-            this.accessControl = requireNonNull(accessControl, "accessControl is null");
         }
 
         @Override
@@ -208,7 +248,7 @@ final class ShowQueriesRewrite
             accessControl.checkCanShowTables(session.toSecurityContext(), schema);
 
             if (!metadata.catalogExists(session, schema.getCatalogName())) {
-                throw semanticException(CATALOG_NOT_FOUND, showTables, "Catalog '%s' does not exist", schema.getCatalogName());
+                throw semanticException(CATALOG_NOT_FOUND, showTables, "Catalog '%s' not found", schema.getCatalogName());
             }
 
             if (!metadata.schemaExists(session, schema)) {
@@ -236,30 +276,33 @@ final class ShowQueriesRewrite
         @Override
         protected Node visitShowGrants(ShowGrants showGrants, Void context)
         {
-            // TODO: make this method redirection aware
             String catalogName = session.getCatalog().orElse(null);
             Optional<Expression> predicate = Optional.empty();
 
-            Optional<QualifiedName> tableName = showGrants.getTableName();
+            // TODO: Should this handle any entityKind?
+            Optional<QualifiedName> tableName = showGrants.getGrantObject().map(GrantObject::getName);
             if (tableName.isPresent()) {
                 QualifiedObjectName qualifiedTableName = createQualifiedObjectName(session, showGrants, tableName.get());
-
-                if (metadata.getView(session, qualifiedTableName).isEmpty() &&
-                        metadata.getTableHandle(session, qualifiedTableName).isEmpty()) {
-                    throw semanticException(TABLE_NOT_FOUND, showGrants, "Table '%s' does not exist", tableName);
+                if (!metadata.isView(session, qualifiedTableName)) {
+                    RedirectionAwareTableHandle redirection = metadata.getRedirectionAwareTableHandle(session, qualifiedTableName);
+                    if (redirection.tableHandle().isEmpty()) {
+                        throw semanticException(TABLE_NOT_FOUND, showGrants, "Table '%s' does not exist", tableName);
+                    }
+                    if (redirection.redirectedTableName().isPresent()) {
+                        throw semanticException(NOT_SUPPORTED, showGrants, "Table %s is redirected to %s and SHOW GRANTS is not supported with table redirections", tableName.get(), redirection.redirectedTableName().get());
+                    }
                 }
 
-                catalogName = qualifiedTableName.getCatalogName();
+                catalogName = qualifiedTableName.catalogName();
 
                 // Check is wrong here, it should be accessControl#checkCanShowGrants() which is not yet implemented
                 accessControl.checkCanShowTables(
                         session.toSecurityContext(),
-                        new CatalogSchemaName(catalogName, qualifiedTableName.getSchemaName()));
+                        new CatalogSchemaName(catalogName, qualifiedTableName.schemaName()));
 
-                predicate = Optional.of(combineConjuncts(
-                        metadata,
-                        equal(identifier("table_schema"), new StringLiteral(qualifiedTableName.getSchemaName())),
-                        equal(identifier("table_name"), new StringLiteral(qualifiedTableName.getObjectName()))));
+                predicate = Optional.of(and(
+                        equal(identifier("table_schema"), new StringLiteral(qualifiedTableName.schemaName())),
+                        equal(identifier("table_name"), new StringLiteral(qualifiedTableName.objectName()))));
             }
             else {
                 if (catalogName == null) {
@@ -306,15 +349,13 @@ final class ShowQueriesRewrite
                 List<Expression> rows = enabledRoles.stream()
                         .map(role -> row(new StringLiteral(role)))
                         .collect(toList());
-                return singleColumnValues(rows, "Role");
+                return singleColumnValues(rows, "Role", VARCHAR);
             }
-            else {
-                accessControl.checkCanShowRoles(session.toSecurityContext(), catalog);
-                List<Expression> rows = metadata.listRoles(session, catalog).stream()
-                        .map(role -> row(new StringLiteral(role)))
-                        .collect(toList());
-                return singleColumnValues(rows, "Role");
-            }
+            accessControl.checkCanShowRoles(session.toSecurityContext(), catalog);
+            List<Expression> rows = metadata.listRoles(session, catalog).stream()
+                    .map(role -> row(new StringLiteral(role)))
+                    .collect(toList());
+            return singleColumnValues(rows, "Role", VARCHAR);
         }
 
         @Override
@@ -333,14 +374,14 @@ final class ShowQueriesRewrite
                     .map(roleGrant -> row(new StringLiteral(roleGrant.getRoleName())))
                     .collect(toList());
 
-            return singleColumnValues(rows, "Role Grants");
+            return singleColumnValues(rows, "Role Grants", VARCHAR);
         }
 
-        private static Query singleColumnValues(List<Expression> rows, String columnName)
+        private static Query singleColumnValues(List<Expression> rows, String columnName, Type type)
         {
             List<String> columns = ImmutableList.of(columnName);
             if (rows.isEmpty()) {
-                return emptyQuery(columns);
+                return emptyQuery(columns, ImmutableList.of(type));
             }
             return simpleQuery(
                     selectList(new AllColumns()),
@@ -377,7 +418,7 @@ final class ShowQueriesRewrite
         @Override
         protected Node visitShowCatalogs(ShowCatalogs node, Void context)
         {
-            List<Expression> rows = listCatalogs(session, metadata, accessControl).keySet().stream()
+            List<Expression> rows = listCatalogNames(session, metadata, accessControl, Domain.all(VARCHAR)).stream()
                     .map(name -> row(new StringLiteral(name)))
                     .collect(toImmutableList());
 
@@ -404,26 +445,26 @@ final class ShowQueriesRewrite
         protected Node visitShowColumns(ShowColumns showColumns, Void context)
         {
             QualifiedObjectName tableName = createQualifiedObjectName(session, showColumns, showColumns.getTable());
-            getRequiredCatalogHandle(metadata, session, showColumns, tableName.getCatalogName());
-            if (!metadata.schemaExists(session, new CatalogSchemaName(tableName.getCatalogName(), tableName.getSchemaName()))) {
-                throw semanticException(SCHEMA_NOT_FOUND, showColumns, "Schema '%s' does not exist", tableName.getSchemaName());
+            getRequiredCatalogHandle(metadata, session, showColumns, tableName.catalogName());
+            if (!metadata.schemaExists(session, new CatalogSchemaName(tableName.catalogName(), tableName.schemaName()))) {
+                throw semanticException(SCHEMA_NOT_FOUND, showColumns, "Schema '%s' does not exist", tableName.schemaName());
             }
 
-            boolean isMaterializedView = metadata.getMaterializedView(session, tableName).isPresent();
+            boolean isMaterializedView = metadata.isMaterializedView(session, tableName);
             boolean isView = false;
             QualifiedObjectName targetTableName = tableName;
             Optional<TableHandle> tableHandle = Optional.empty();
             // Check for view if materialized view is not present
             if (!isMaterializedView) {
-                isView = metadata.getView(session, tableName).isPresent();
+                isView = metadata.isView(session, tableName);
                 // Check for table if view is not present
                 if (!isView) {
                     RedirectionAwareTableHandle redirection = metadata.getRedirectionAwareTableHandle(session, tableName);
-                    tableHandle = redirection.getTableHandle();
+                    tableHandle = redirection.tableHandle();
                     if (tableHandle.isEmpty()) {
                         throw semanticException(TABLE_NOT_FOUND, showColumns, "Table '%s' does not exist", tableName);
                     }
-                    targetTableName = redirection.getRedirectedTableName().orElse(tableName);
+                    targetTableName = redirection.redirectedTableName().orElse(tableName);
                 }
             }
 
@@ -447,8 +488,8 @@ final class ShowQueriesRewrite
             accessControl.checkCanShowColumns(session.toSecurityContext(), targetTableName.asCatalogSchemaTableName());
 
             Expression predicate = logicalAnd(
-                    equal(identifier("table_schema"), new StringLiteral(targetTableName.getSchemaName())),
-                    equal(identifier("table_name"), new StringLiteral(targetTableName.getObjectName())));
+                    equal(identifier("table_schema"), new StringLiteral(targetTableName.schemaName())),
+                    equal(identifier("table_name"), new StringLiteral(targetTableName.objectName())));
             Optional<String> likePattern = showColumns.getLikePattern();
             if (likePattern.isPresent()) {
                 Expression likePredicate = new LikePredicate(
@@ -464,255 +505,220 @@ final class ShowQueriesRewrite
                             aliasedName("data_type", "Type"),
                             aliasedNullToEmpty("extra_info", "Extra"),
                             aliasedNullToEmpty("comment", "Comment")),
-                    from(targetTableName.getCatalogName(), COLUMNS.getSchemaTableName()),
+                    from(targetTableName.catalogName(), COLUMNS.getSchemaTableName()),
                     predicate,
                     ordering(ascending("ordinal_position")));
-        }
-
-        private static <T> Expression getExpression(PropertyMetadata<T> property, Object value)
-                throws TrinoException
-        {
-            return toExpression(property.encode(property.getJavaType().cast(value)));
-        }
-
-        private static Expression toExpression(Object value)
-                throws TrinoException
-        {
-            if (value instanceof String) {
-                return new StringLiteral(value.toString());
-            }
-
-            if (value instanceof Boolean) {
-                return new BooleanLiteral(value.toString());
-            }
-
-            if (value instanceof Long || value instanceof Integer) {
-                return new LongLiteral(value.toString());
-            }
-
-            if (value instanceof Double) {
-                return new DoubleLiteral(value.toString());
-            }
-
-            if (value instanceof List) {
-                List<?> list = (List<?>) value;
-                return new ArrayConstructor(list.stream()
-                        .map(Visitor::toExpression)
-                        .collect(toList()));
-            }
-
-            throw new TrinoException(INVALID_TABLE_PROPERTY, format("Failed to convert object of type %s to expression: %s", value.getClass().getName(), value));
         }
 
         @Override
         protected Node visitShowCreate(ShowCreate node, Void context)
         {
-            if (node.getType() == MATERIALIZED_VIEW) {
-                QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
-                Optional<ConnectorMaterializedViewDefinition> viewDefinition = metadata.getMaterializedView(session, objectName);
-
-                if (viewDefinition.isEmpty()) {
-                    if (metadata.getView(session, objectName).isPresent()) {
-                        throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a view, not a materialized view", objectName);
-                    }
-
-                    if (metadata.getTableHandle(session, objectName).isPresent()) {
-                        throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a table, not a materialized view", objectName);
-                    }
-
-                    throw semanticException(TABLE_NOT_FOUND, node, "Materialized view '%s' does not exist", objectName);
-                }
-
-                Query query = parseView(viewDefinition.get().getOriginalSql(), objectName, node);
-                List<Identifier> parts = Lists.reverse(node.getName().getOriginalParts());
-                Identifier tableName = parts.get(0);
-                Identifier schemaName = (parts.size() > 1) ? parts.get(1) : new Identifier(objectName.getSchemaName());
-                Identifier catalogName = (parts.size() > 2) ? parts.get(2) : new Identifier(objectName.getCatalogName());
-
-                accessControl.checkCanShowCreateTable(session.toSecurityContext(), new QualifiedObjectName(catalogName.getValue(), schemaName.getValue(), tableName.getValue()));
-
-                Map<String, Object> properties = viewDefinition.get().getProperties();
-                Map<String, PropertyMetadata<?>> allMaterializedViewProperties = metadata.getMaterializedViewPropertyManager()
-                        .getAllProperties()
-                        .get(new CatalogName(catalogName.getValue()));
-                List<Property> propertyNodes = buildProperties(objectName, Optional.empty(), INVALID_MATERIALIZED_VIEW_PROPERTY, properties, allMaterializedViewProperties);
-
-                String sql = formatSql(new CreateMaterializedView(Optional.empty(), QualifiedName.of(ImmutableList.of(catalogName, schemaName, tableName)),
-                        query, false, false, propertyNodes, viewDefinition.get().getComment())).trim();
-                return singleValueQuery("Create Materialized View", sql);
-            }
-
-            if (node.getType() == VIEW) {
-                QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
-
-                if (metadata.getMaterializedView(session, objectName).isPresent()) {
-                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a materialized view, not a view", objectName);
-                }
-
-                Optional<ConnectorViewDefinition> viewDefinition = metadata.getView(session, objectName);
-
-                if (viewDefinition.isEmpty()) {
-                    if (metadata.getTableHandle(session, objectName).isPresent()) {
-                        throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a table, not a view", objectName);
-                    }
-                    throw semanticException(TABLE_NOT_FOUND, node, "View '%s' does not exist", objectName);
-                }
-
-                Query query = parseView(viewDefinition.get().getOriginalSql(), objectName, node);
-                List<Identifier> parts = Lists.reverse(node.getName().getOriginalParts());
-                Identifier tableName = parts.get(0);
-                Identifier schemaName = (parts.size() > 1) ? parts.get(1) : new Identifier(objectName.getSchemaName());
-                Identifier catalogName = (parts.size() > 2) ? parts.get(2) : new Identifier(objectName.getCatalogName());
-
-                accessControl.checkCanShowCreateTable(session.toSecurityContext(), new QualifiedObjectName(catalogName.getValue(), schemaName.getValue(), tableName.getValue()));
-
-                CreateView.Security security = viewDefinition.get().isRunAsInvoker() ? INVOKER : DEFINER;
-                String sql = formatSql(new CreateView(
-                        QualifiedName.of(ImmutableList.of(catalogName, schemaName, tableName)),
-                        query,
-                        false,
-                        viewDefinition.get().getComment(),
-                        Optional.of(security)))
-                        .trim();
-                return singleValueQuery("Create View", sql);
-            }
-
-            if (node.getType() == TABLE) {
-                QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
-
-                if (metadata.getMaterializedView(session, objectName).isPresent()) {
-                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a materialized view, not a table", objectName);
-                }
-
-                if (metadata.getView(session, objectName).isPresent()) {
-                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a view, not a table", objectName);
-                }
-
-                RedirectionAwareTableHandle redirection = metadata.getRedirectionAwareTableHandle(session, objectName);
-                Optional<TableHandle> tableHandle = redirection.getTableHandle();
-                if (tableHandle.isEmpty()) {
-                    throw semanticException(TABLE_NOT_FOUND, node, "Table '%s' does not exist", objectName);
-                }
-
-                QualifiedObjectName targetTableName = redirection.getRedirectedTableName().orElse(objectName);
-                accessControl.checkCanShowCreateTable(session.toSecurityContext(), targetTableName);
-                ConnectorTableMetadata connectorTableMetadata = metadata.getTableMetadata(session, tableHandle.get()).getMetadata();
-
-                Map<String, PropertyMetadata<?>> allColumnProperties = metadata.getColumnPropertyManager().getAllProperties().get(tableHandle.get().getCatalogName());
-
-                List<TableElement> columns = connectorTableMetadata.getColumns().stream()
-                        .filter(column -> !column.isHidden())
-                        .map(column -> {
-                            List<Property> propertyNodes = buildProperties(targetTableName, Optional.of(column.getName()), INVALID_COLUMN_PROPERTY, column.getProperties(), allColumnProperties);
-                            return new ColumnDefinition(
-                                    new Identifier(column.getName()),
-                                    toSqlType(column.getType()),
-                                    column.isNullable(),
-                                    propertyNodes,
-                                    Optional.ofNullable(column.getComment()));
-                        })
-                        .collect(toImmutableList());
-
-                Map<String, Object> properties = connectorTableMetadata.getProperties();
-                Map<String, PropertyMetadata<?>> allTableProperties = metadata.getTablePropertyManager().getAllProperties().get(tableHandle.get().getCatalogName());
-                List<Property> propertyNodes = buildProperties(targetTableName, Optional.empty(), INVALID_TABLE_PROPERTY, properties, allTableProperties);
-
-                CreateTable createTable = new CreateTable(
-                        QualifiedName.of(objectName.getCatalogName(), objectName.getSchemaName(), objectName.getObjectName()),
-                        columns,
-                        false,
-                        propertyNodes,
-                        connectorTableMetadata.getComment());
-                return singleValueQuery("Create Table", formatSql(createTable).trim());
-            }
-
-            if (node.getType() == SCHEMA) {
-                CatalogSchemaName schemaName = createCatalogSchemaName(session, node, Optional.of(node.getName()));
-
-                if (!metadata.schemaExists(session, schemaName)) {
-                    throw semanticException(SCHEMA_NOT_FOUND, node, "Schema '%s' does not exist", schemaName);
-                }
-
-                accessControl.checkCanShowCreateSchema(session.toSecurityContext(), schemaName);
-
-                Map<String, Object> properties = metadata.getSchemaProperties(session, schemaName);
-                Map<String, PropertyMetadata<?>> allTableProperties = metadata.getSchemaPropertyManager().getAllProperties().get(new CatalogName(schemaName.getCatalogName()));
-                QualifiedName qualifiedSchemaName = QualifiedName.of(schemaName.getCatalogName(), schemaName.getSchemaName());
-                List<Property> propertyNodes = buildProperties(qualifiedSchemaName, Optional.empty(), INVALID_SCHEMA_PROPERTY, properties, allTableProperties);
-
-                Optional<PrincipalSpecification> owner = metadata.getSchemaOwner(session, schemaName).map(MetadataUtil::createPrincipal);
-
-                CreateSchema createSchema = new CreateSchema(
-                        qualifiedSchemaName,
-                        false,
-                        propertyNodes,
-                        owner);
-                return singleValueQuery("Create Schema", formatSql(createSchema).trim());
-            }
-
-            throw new UnsupportedOperationException("SHOW CREATE only supported for schemas, tables and views");
+            return switch (node.getType()) {
+                case MATERIALIZED_VIEW -> showCreateMaterializedView(node);
+                case VIEW -> showCreateView(node);
+                case TABLE -> showCreateTable(node);
+                case SCHEMA -> showCreateSchema(node);
+                case FUNCTION -> showCreateFunction(node);
+            };
         }
 
-        private static List<Property> buildProperties(
-                Object objectName,
-                Optional<String> columnName,
-                StandardErrorCode errorCode,
-                Map<String, Object> properties,
-                Map<String, PropertyMetadata<?>> allProperties)
+        private Query showCreateMaterializedView(ShowCreate node)
         {
-            if (properties.isEmpty()) {
-                return Collections.emptyList();
+            QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
+            Optional<MaterializedViewDefinition> viewDefinition = metadata.getMaterializedView(session, objectName);
+
+            if (viewDefinition.isEmpty()) {
+                if (metadata.isView(session, objectName)) {
+                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a view, not a materialized view", objectName);
+                }
+
+                if (metadata.getTableHandle(session, objectName).isPresent()) {
+                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a table, not a materialized view", objectName);
+                }
+
+                throw semanticException(TABLE_NOT_FOUND, node, "Materialized view '%s' does not exist", objectName);
             }
 
-            ImmutableSortedMap.Builder<String, Expression> sqlProperties = ImmutableSortedMap.naturalOrder();
+            Query query = parseView(viewDefinition.get().getOriginalSql(), objectName, node);
+            List<Identifier> parts = node.getName().getOriginalParts().reversed();
+            Identifier tableName = parts.get(0);
+            Identifier schemaName = (parts.size() > 1) ? parts.get(1) : new Identifier(objectName.schemaName());
+            Identifier catalogName = (parts.size() > 2) ? parts.get(2) : new Identifier(objectName.catalogName());
 
-            for (Map.Entry<String, Object> propertyEntry : properties.entrySet()) {
-                String propertyName = propertyEntry.getKey();
-                Object value = propertyEntry.getValue();
-                if (value == null) {
-                    throw new TrinoException(errorCode, format("Property %s for %s cannot have a null value", propertyName, toQualifiedName(objectName, columnName)));
-                }
+            accessControl.checkCanShowCreateTable(session.toSecurityContext(), new QualifiedObjectName(catalogName.getValue(), schemaName.getValue(), tableName.getValue()));
 
-                PropertyMetadata<?> property = allProperties.get(propertyName);
-                if (property == null) {
-                    throw new TrinoException(errorCode, "No PropertyMetadata for property: " + propertyName);
-                }
-                if (!Primitives.wrap(property.getJavaType()).isInstance(value)) {
-                    throw new TrinoException(errorCode, format(
-                            "Property %s for %s should have value of type %s, not %s",
-                            propertyName,
-                            toQualifiedName(objectName, columnName),
-                            property.getJavaType().getName(),
-                            value.getClass().getName()));
-                }
+            Map<String, Object> properties = metadata.getMaterializedViewProperties(session, objectName, viewDefinition.get());
+            CatalogHandle catalogHandle = getRequiredCatalogHandle(metadata, session, node, catalogName.getValue());
+            Collection<PropertyMetadata<?>> allMaterializedViewProperties = materializedViewPropertyManager.getAllProperties(catalogHandle);
+            List<Property> propertyNodes = toSqlProperties("materialized view " + objectName, INVALID_MATERIALIZED_VIEW_PROPERTY, properties, allMaterializedViewProperties);
 
-                Expression sqlExpression = getExpression(property, value);
-                sqlProperties.put(propertyName, sqlExpression);
+            String sql = formatSql(new CreateMaterializedView(
+                    Optional.empty(),
+                    QualifiedName.of(ImmutableList.of(catalogName, schemaName, tableName)),
+                    query,
+                    false,
+                    false,
+                    Optional.empty(), // TODO support GRACE PERIOD
+                    propertyNodes,
+                    viewDefinition.get().getComment())).trim();
+            return singleValueQuery("Create Materialized View", sql);
+        }
+
+        private Query showCreateView(ShowCreate node)
+        {
+            QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
+
+            if (metadata.isMaterializedView(session, objectName)) {
+                throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a materialized view, not a view", objectName);
             }
 
-            return sqlProperties.build().entrySet().stream()
-                    .map(entry -> new Property(new Identifier(entry.getKey()), entry.getValue()))
+            Optional<ViewDefinition> viewDefinition = metadata.getView(session, objectName);
+
+            if (viewDefinition.isEmpty()) {
+                if (metadata.getTableHandle(session, objectName).isPresent()) {
+                    throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a table, not a view", objectName);
+                }
+                throw semanticException(TABLE_NOT_FOUND, node, "View '%s' does not exist", objectName);
+            }
+
+            Query query = parseView(viewDefinition.get().getOriginalSql(), objectName, node);
+            List<Identifier> parts = node.getName().getOriginalParts().reversed();
+            Identifier tableName = parts.get(0);
+            Identifier schemaName = (parts.size() > 1) ? parts.get(1) : new Identifier(objectName.schemaName());
+            Identifier catalogName = (parts.size() > 2) ? parts.get(2) : new Identifier(objectName.catalogName());
+
+            accessControl.checkCanShowCreateTable(session.toSecurityContext(), new QualifiedObjectName(catalogName.getValue(), schemaName.getValue(), tableName.getValue()));
+
+            Map<String, Object> properties = metadata.getViewProperties(session, objectName);
+            CatalogHandle catalogHandle = getRequiredCatalogHandle(metadata, session, node, catalogName.getValue());
+            Collection<PropertyMetadata<?>> allViewProperties = viewPropertyManager.getAllProperties(catalogHandle);
+            List<Property> propertyNodes = toSqlProperties("view " + objectName, INVALID_VIEW_PROPERTY, properties, allViewProperties);
+            CreateView.Security security = viewDefinition.get().isRunAsInvoker() ? INVOKER : DEFINER;
+            String sql = formatSql(new CreateView(
+                    QualifiedName.of(ImmutableList.of(catalogName, schemaName, tableName)),
+                    query,
+                    false,
+                    viewDefinition.get().getComment(),
+                    Optional.of(security),
+                    propertyNodes))
+                    .trim();
+            return singleValueQuery("Create View", sql);
+        }
+
+        private Query showCreateTable(ShowCreate node)
+        {
+            QualifiedObjectName objectName = createQualifiedObjectName(session, node, node.getName());
+
+            if (metadata.isMaterializedView(session, objectName)) {
+                throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a materialized view, not a table", objectName);
+            }
+
+            if (metadata.isView(session, objectName)) {
+                throw semanticException(NOT_SUPPORTED, node, "Relation '%s' is a view, not a table", objectName);
+            }
+
+            RedirectionAwareTableHandle redirection = metadata.getRedirectionAwareTableHandle(session, objectName);
+            TableHandle tableHandle = redirection.tableHandle()
+                    .orElseThrow(() -> semanticException(TABLE_NOT_FOUND, node, "Table '%s' does not exist", objectName));
+
+            QualifiedObjectName targetTableName = redirection.redirectedTableName().orElse(objectName);
+            accessControl.checkCanShowCreateTable(session.toSecurityContext(), targetTableName);
+            ConnectorTableMetadata connectorTableMetadata = metadata.getTableMetadata(session, tableHandle).metadata();
+
+            Collection<PropertyMetadata<?>> allColumnProperties = columnPropertyManager.getAllProperties(tableHandle.catalogHandle());
+
+            List<TableElement> columns = connectorTableMetadata.getColumns().stream()
+                    .filter(column -> !column.isHidden())
+                    .map(column -> {
+                        List<Property> propertyNodes = toSqlProperties(
+                                "column %s of table %s".formatted(column.getName(), objectName),
+                                INVALID_COLUMN_PROPERTY,
+                                column.getProperties(),
+                                allColumnProperties);
+                        return new ColumnDefinition(
+                                QualifiedName.of(column.getName()),
+                                toSqlType(column.getType()),
+                                column.isNullable(),
+                                propertyNodes,
+                                Optional.ofNullable(column.getComment()));
+                    })
                     .collect(toImmutableList());
+
+            Map<String, Object> properties = connectorTableMetadata.getProperties();
+            Collection<PropertyMetadata<?>> allTableProperties = tablePropertyManager.getAllProperties(tableHandle.catalogHandle());
+            List<Property> propertyNodes = toSqlProperties("table " + targetTableName, INVALID_TABLE_PROPERTY, properties, allTableProperties);
+
+            CreateTable createTable = new CreateTable(
+                    QualifiedName.of(targetTableName.catalogName(), targetTableName.schemaName(), targetTableName.objectName()),
+                    columns,
+                    FAIL,
+                    propertyNodes,
+                    connectorTableMetadata.getComment());
+            return singleValueQuery("Create Table", formatSql(createTable).trim());
         }
 
-        private static String toQualifiedName(Object objectName, Optional<String> columnName)
+        private Query showCreateSchema(ShowCreate node)
         {
-            return columnName.map(s -> format("column %s of table %s", s, objectName))
-                    .orElseGet(() -> "table " + objectName);
+            CatalogSchemaName schemaName = createCatalogSchemaName(session, node, Optional.of(node.getName()));
+
+            if (!metadata.schemaExists(session, schemaName)) {
+                throw semanticException(SCHEMA_NOT_FOUND, node, "Schema '%s' does not exist", schemaName);
+            }
+
+            accessControl.checkCanShowCreateSchema(session.toSecurityContext(), schemaName);
+
+            Map<String, Object> properties = metadata.getSchemaProperties(session, schemaName);
+            CatalogHandle catalogHandle = getRequiredCatalogHandle(metadata, session, node, schemaName.getCatalogName());
+            Collection<PropertyMetadata<?>> allTableProperties = schemaPropertyManager.getAllProperties(catalogHandle);
+            QualifiedName qualifiedSchemaName = QualifiedName.of(schemaName.getCatalogName(), schemaName.getSchemaName());
+            List<Property> propertyNodes = toSqlProperties("schema " + qualifiedSchemaName, INVALID_SCHEMA_PROPERTY, properties, allTableProperties);
+
+            Optional<PrincipalSpecification> owner = metadata.getSchemaOwner(session, schemaName).map(MetadataUtil::createPrincipal);
+
+            CreateSchema createSchema = new CreateSchema(
+                    qualifiedSchemaName,
+                    false,
+                    propertyNodes,
+                    owner);
+            return singleValueQuery("Create Schema", formatSql(createSchema).trim());
+        }
+
+        private Node showCreateFunction(ShowCreate node)
+        {
+            QualifiedObjectName functionName = qualifiedFunctionName(functionSchema, node, node.getName());
+
+            accessControl.checkCanShowCreateFunction(session.toSecurityContext(), functionName);
+
+            Collection<LanguageFunction> functions = metadata.getLanguageFunctions(session, functionName);
+            if (functions.isEmpty()) {
+                throw semanticException(NOT_FOUND, node, "Function not found");
+            }
+
+            List<Expression> rows = functions.stream()
+                    .map(function -> row(new StringLiteral("CREATE " + function.sql())))
+                    .collect(toImmutableList());
+
+            return simpleQuery(
+                    selectList(new AllColumns()),
+                    aliased(new Values(rows), "t", ImmutableList.of("Create Function")));
         }
 
         @Override
         protected Node visitShowFunctions(ShowFunctions node, Void context)
         {
-            List<Expression> rows = metadata.listFunctions().stream()
+            Collection<FunctionMetadata> functions;
+            if (node.getSchema().isPresent()) {
+                CatalogSchemaName schema = createCatalogSchemaName(session, node, node.getSchema());
+                accessControl.checkCanShowFunctions(session.toSecurityContext(), schema);
+                functions = listFunctions(schema);
+            }
+            else {
+                functions = listFunctions();
+            }
+
+            List<Expression> rows = functions.stream()
                     .filter(function -> !function.isHidden())
-                    .map(function -> row(
-                            new StringLiteral(function.getSignature().getName()),
-                            new StringLiteral(function.getSignature().getReturnType().toString()),
-                            new StringLiteral(Joiner.on(", ").join(function.getSignature().getArgumentTypes())),
-                            new StringLiteral(getFunctionType(function)),
-                            function.isDeterministic() ? TRUE_LITERAL : FALSE_LITERAL,
-                            new StringLiteral(nullToEmpty(function.getDescription()))))
+                    .flatMap(metadata -> metadata.getNames().stream().map(alias -> toRow(alias, metadata)))
                     .collect(toImmutableList());
 
             Map<String, String> columns = ImmutableMap.<String, String>builder()
@@ -722,15 +728,19 @@ final class ShowQueriesRewrite
                     .put("function_type", "Function Type")
                     .put("deterministic", "Deterministic")
                     .put("description", "Description")
-                    .build();
+                    .buildOrThrow();
+
+            if (rows.isEmpty()) {
+                return emptyQuery(ImmutableList.copyOf(columns.values()), ImmutableList.of(VARCHAR, VARCHAR, VARCHAR, VARCHAR, BOOLEAN, VARCHAR));
+            }
 
             return simpleQuery(
                     selectAll(columns.entrySet().stream()
                             .map(entry -> aliasedName(entry.getKey(), entry.getValue()))
                             .collect(toImmutableList())),
                     aliased(new Values(rows), "functions", ImmutableList.copyOf(columns.keySet())),
-                    node.getLikePattern().map(like ->
-                            new LikePredicate(
+                    node.getLikePattern()
+                            .map(like -> new LikePredicate(
                                     identifier("function_name"),
                                     new StringLiteral(like),
                                     node.getEscape().map(StringLiteral::new)))
@@ -746,27 +756,60 @@ final class ShowQueriesRewrite
                             ascending("function_type")));
         }
 
+        private static Row toRow(String alias, FunctionMetadata function)
+        {
+            return row(
+                    new StringLiteral(alias),
+                    new StringLiteral(function.getSignature().getReturnType().toString()),
+                    new StringLiteral(Joiner.on(", ").join(function.getSignature().getArgumentTypes())),
+                    new StringLiteral(getFunctionType(function)),
+                    function.isDeterministic() ? TRUE_LITERAL : FALSE_LITERAL,
+                    new StringLiteral(nullToEmpty(function.getDescription())));
+        }
+
+        private Collection<FunctionMetadata> listFunctions()
+        {
+            ImmutableList.Builder<FunctionMetadata> functions = ImmutableList.builder();
+            functions.addAll(metadata.listGlobalFunctions(session));
+            for (CatalogSchemaName name : session.getPath().getPath()) {
+                functions.addAll(metadata.listFunctions(session, name));
+            }
+            return functions.build();
+        }
+
+        private Collection<FunctionMetadata> listFunctions(CatalogSchemaName schema)
+        {
+            return filterFunctions(schema, metadata.listFunctions(session, schema));
+        }
+
+        private Collection<FunctionMetadata> filterFunctions(CatalogSchemaName schema, Iterable<FunctionMetadata> functions)
+        {
+            Multimap<SchemaFunctionName, FunctionMetadata> functionsByName = Multimaps.index(functions, function ->
+                    new SchemaFunctionName(schema.getSchemaName(), function.getCanonicalName()));
+
+            Set<SchemaFunctionName> filtered = accessControl.filterFunctions(session.toSecurityContext(), schema.getCatalogName(), functionsByName.keySet());
+
+            return Multimaps.filterKeys(functionsByName, filtered::contains).values();
+        }
+
         private static String getFunctionType(FunctionMetadata function)
         {
             FunctionKind kind = function.getKind();
-            switch (kind) {
-                case AGGREGATE:
-                    return "aggregate";
-                case WINDOW:
-                    return "window";
-                case SCALAR:
-                    return "scalar";
-            }
-            throw new IllegalArgumentException("Unsupported function kind: " + kind);
+            return switch (kind) {
+                case AGGREGATE -> "aggregate";
+                case WINDOW -> "window";
+                case SCALAR -> "scalar";
+                // TODO https://github.com/trinodb/trino/issues/12550
+                case TABLE -> throw new IllegalArgumentException("Unexpected function kind: " + kind);
+            };
         }
 
         @Override
-
         protected Node visitShowSession(ShowSession node, Void context)
         {
             ImmutableList.Builder<Expression> rows = ImmutableList.builder();
-            SortedMap<String, CatalogName> catalogNames = listCatalogs(session, metadata, accessControl);
-            List<SessionPropertyValue> sessionProperties = metadata.getSessionPropertyManager().getAllSessionProperties(session, catalogNames);
+            List<CatalogInfo> catalogInfos = listCatalogs(session, metadata, accessControl);
+            List<SessionPropertyValue> sessionProperties = sessionPropertyManager.getAllSessionProperties(session, catalogInfos);
             for (SessionPropertyValue sessionProperty : sessionProperties) {
                 if (sessionProperty.isHidden()) {
                     continue;
@@ -812,7 +855,7 @@ final class ShowQueriesRewrite
         private Query parseView(String view, QualifiedObjectName name, Node node)
         {
             try {
-                Statement statement = sqlParser.createStatement(view, createParsingOptions(session));
+                Statement statement = parser.createStatement(view);
                 return (Query) statement;
             }
             catch (ParsingException e) {
@@ -829,6 +872,25 @@ final class ShowQueriesRewrite
         protected Node visitNode(Node node, Void context)
         {
             return node;
+        }
+
+        public static Query emptyQuery(List<String> columns, List<Type> types)
+        {
+            ImmutableList.Builder<SelectItem> items = ImmutableList.builder();
+            for (int i = 0; i < columns.size(); i++) {
+                items.add(new SingleColumn(new Cast(new NullLiteral(), toSqlType(types.get(i))), identifier(columns.get(i))));
+            }
+            Optional<Expression> where = Optional.of(FALSE_LITERAL);
+            return query(new QuerySpecification(
+                    selectAll(items.build()),
+                    Optional.empty(),
+                    where,
+                    Optional.empty(),
+                    Optional.empty(),
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    Optional.empty(),
+                    Optional.empty()));
         }
     }
 }

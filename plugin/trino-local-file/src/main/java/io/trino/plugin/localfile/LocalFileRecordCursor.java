@@ -59,6 +59,7 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTim
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
+import static java.nio.charset.Charset.defaultCharset;
 import static java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -89,7 +90,7 @@ public class LocalFileRecordCursor
         fieldToColumnIndex = new int[columns.size()];
         for (int i = 0; i < columns.size(); i++) {
             LocalFileColumnHandle columnHandle = columns.get(i);
-            fieldToColumnIndex[i] = columnHandle.getOrdinalPosition();
+            fieldToColumnIndex[i] = columnHandle.ordinalPosition();
         }
         this.includeServer = isThisServerIncluded(address, predicate, localFileTables.getTable(tableName));
         this.reader = includeServer ? getFilesReader(localFileTables, predicate, tableName) : null;
@@ -97,7 +98,7 @@ public class LocalFileRecordCursor
 
     private static boolean isThisServerIncluded(HostAddress address, TupleDomain<LocalFileColumnHandle> predicate, LocalFileTableHandle table)
     {
-        if (table.getServerAddressColumn().isEmpty()) {
+        if (table.serverAddressColumn().isEmpty()) {
             return true;
         }
 
@@ -107,7 +108,7 @@ public class LocalFileRecordCursor
         }
 
         Set<Domain> serverAddressDomain = domains.get().entrySet().stream()
-                .filter(entry -> entry.getKey().getOrdinalPosition() == table.getServerAddressColumn().getAsInt())
+                .filter(entry -> entry.getKey().ordinalPosition() == table.serverAddressColumn().getAsInt())
                 .map(Map.Entry::getValue)
                 .collect(toSet());
 
@@ -128,7 +129,7 @@ public class LocalFileRecordCursor
         LocalFileTableHandle table = localFileTables.getTable(tableName);
         List<File> fileNames = localFileTables.getFiles(tableName);
         try {
-            return new FilesReader(table.getTimestampColumn(), fileNames.iterator(), predicate);
+            return new FilesReader(table.timestampColumn(), fileNames.iterator(), predicate);
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -151,7 +152,7 @@ public class LocalFileRecordCursor
     public Type getType(int field)
     {
         checkArgument(field < columns.size(), "Invalid field index");
-        return columns.get(field).getColumnType();
+        return columns.get(field).columnType();
     }
 
     @Override
@@ -197,10 +198,8 @@ public class LocalFileRecordCursor
         if (getType(field).equals(createTimestampWithTimeZoneType(3))) {
             return parseTimestamp(getFieldValue(field));
         }
-        else {
-            checkFieldType(field, BIGINT, INTEGER);
-            return Long.parseLong(getFieldValue(field));
-        }
+        checkFieldType(field, BIGINT, INTEGER);
+        return Long.parseLong(getFieldValue(field));
     }
 
     @Override
@@ -288,7 +287,7 @@ public class LocalFileRecordCursor
             if (domains.isPresent() && timestampOrdinalPosition.isPresent()) {
                 Map<LocalFileColumnHandle, Domain> domainMap = domains.get();
                 Set<Domain> timestampDomain = domainMap.entrySet().stream()
-                        .filter(entry -> entry.getKey().getOrdinalPosition() == timestampOrdinalPosition.getAsInt())
+                        .filter(entry -> entry.getKey().ordinalPosition() == timestampOrdinalPosition.getAsInt())
                         .map(Map.Entry::getValue)
                         .collect(toSet());
 
@@ -309,7 +308,7 @@ public class LocalFileRecordCursor
             FileInputStream fileInputStream = new FileInputStream(file);
 
             InputStream in = isGZipped(file) ? new GZIPInputStream(fileInputStream) : fileInputStream;
-            return new BufferedReader(new InputStreamReader(in));
+            return new BufferedReader(new InputStreamReader(in, defaultCharset()));
         }
 
         public static boolean isGZipped(File file)
@@ -362,7 +361,7 @@ public class LocalFileRecordCursor
                 try {
                     reader.close();
                 }
-                catch (IOException ignored) {
+                catch (IOException _) {
                 }
             }
         }

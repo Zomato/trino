@@ -13,12 +13,19 @@
  */
 package io.trino.plugin.base.security;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.trino.spi.QueryId;
 import io.trino.spi.connector.CatalogSchemaName;
 import io.trino.spi.connector.CatalogSchemaRoutineName;
 import io.trino.spi.connector.CatalogSchemaTableName;
+import io.trino.spi.connector.ColumnSchema;
+import io.trino.spi.connector.EntityKindAndName;
+import io.trino.spi.connector.EntityPrivilege;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.eventlistener.EventListener;
+import io.trino.spi.function.SchemaFunctionName;
+import io.trino.spi.security.Identity;
 import io.trino.spi.security.Privilege;
 import io.trino.spi.security.SystemAccessControl;
 import io.trino.spi.security.SystemAccessControlFactory;
@@ -28,12 +35,14 @@ import io.trino.spi.security.ViewExpression;
 import io.trino.spi.type.Type;
 
 import java.security.Principal;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static java.util.Objects.requireNonNull;
+import static java.util.Collections.emptyList;
 
 public class AllowAllSystemAccessControl
         implements SystemAccessControl
@@ -54,62 +63,58 @@ public class AllowAllSystemAccessControl
         @Override
         public SystemAccessControl create(Map<String, String> config)
         {
-            requireNonNull(config, "config is null");
             checkArgument(config.isEmpty(), "This access controller does not support any configuration properties");
             return INSTANCE;
         }
     }
 
     @Override
-    public void checkCanImpersonateUser(SystemSecurityContext context, String userName)
-    {
-    }
+    public void checkCanImpersonateUser(Identity identity, String userName) {}
 
     @Override
-    public void checkCanSetUser(Optional<Principal> principal, String userName)
-    {
-    }
+    public void checkCanSetUser(Optional<Principal> principal, String userName) {}
 
     @Override
-    public void checkCanReadSystemInformation(SystemSecurityContext context)
-    {
-    }
+    public void checkCanReadSystemInformation(Identity identity) {}
 
     @Override
-    public void checkCanWriteSystemInformation(SystemSecurityContext context)
-    {
-    }
+    public void checkCanWriteSystemInformation(Identity identity) {}
 
     @Override
-    public void checkCanExecuteQuery(SystemSecurityContext context)
-    {
-    }
+    public void checkCanExecuteQuery(Identity identity) {}
 
     @Override
-    public void checkCanViewQueryOwnedBy(SystemSecurityContext context, String queryOwner)
-    {
-    }
+    public void checkCanExecuteQuery(Identity identity, QueryId queryId) {}
 
     @Override
-    public void checkCanKillQueryOwnedBy(SystemSecurityContext context, String queryOwner)
-    {
-    }
+    public void checkCanViewQueryOwnedBy(Identity identity, Identity queryOwner) {}
 
     @Override
-    public Set<String> filterViewQueryOwnedBy(SystemSecurityContext context, Set<String> queryOwners)
+    public void checkCanKillQueryOwnedBy(Identity identity, Identity queryOwner) {}
+
+    @Override
+    public Collection<Identity> filterViewQueryOwnedBy(Identity identity, Collection<Identity> queryOwners)
     {
         return queryOwners;
     }
 
     @Override
-    public void checkCanSetSystemSessionProperty(SystemSecurityContext context, String propertyName)
+    public void checkCanSetSystemSessionProperty(Identity identity, String propertyName) {}
+
+    @Override
+    public void checkCanSetSystemSessionProperty(Identity identity, QueryId queryId, String propertyName) {}
+
+    @Override
+    public boolean canAccessCatalog(SystemSecurityContext context, String catalogName)
     {
+        return true;
     }
 
     @Override
-    public void checkCanAccessCatalog(SystemSecurityContext context, String catalogName)
-    {
-    }
+    public void checkCanCreateCatalog(SystemSecurityContext context, String catalog) {}
+
+    @Override
+    public void checkCanDropCatalog(SystemSecurityContext context, String catalog) {}
 
     @Override
     public Set<String> filterCatalogs(SystemSecurityContext context, Set<String> catalogs)
@@ -118,29 +123,19 @@ public class AllowAllSystemAccessControl
     }
 
     @Override
-    public void checkCanCreateSchema(SystemSecurityContext context, CatalogSchemaName schema)
-    {
-    }
+    public void checkCanCreateSchema(SystemSecurityContext context, CatalogSchemaName schema, Map<String, Object> properties) {}
 
     @Override
-    public void checkCanDropSchema(SystemSecurityContext context, CatalogSchemaName schema)
-    {
-    }
+    public void checkCanDropSchema(SystemSecurityContext context, CatalogSchemaName schema) {}
 
     @Override
-    public void checkCanRenameSchema(SystemSecurityContext context, CatalogSchemaName schema, String newSchemaName)
-    {
-    }
+    public void checkCanRenameSchema(SystemSecurityContext context, CatalogSchemaName schema, String newSchemaName) {}
 
     @Override
-    public void checkCanSetSchemaAuthorization(SystemSecurityContext context, CatalogSchemaName schema, TrinoPrincipal principal)
-    {
-    }
+    public void checkCanSetSchemaAuthorization(SystemSecurityContext context, CatalogSchemaName schema, TrinoPrincipal principal) {}
 
     @Override
-    public void checkCanShowSchemas(SystemSecurityContext context, String catalogName)
-    {
-    }
+    public void checkCanShowSchemas(SystemSecurityContext context, String catalogName) {}
 
     @Override
     public Set<String> filterSchemas(SystemSecurityContext context, String catalogName, Set<String> schemaNames)
@@ -149,54 +144,34 @@ public class AllowAllSystemAccessControl
     }
 
     @Override
-    public void checkCanShowCreateSchema(SystemSecurityContext context, CatalogSchemaName schemaName)
-    {
-    }
+    public void checkCanShowCreateSchema(SystemSecurityContext context, CatalogSchemaName schemaName) {}
 
     @Override
-    public void checkCanShowCreateTable(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanShowCreateTable(SystemSecurityContext context, CatalogSchemaTableName table) {}
 
     @Override
-    public void checkCanCreateTable(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanCreateTable(SystemSecurityContext context, CatalogSchemaTableName table, Map<String, Object> properties) {}
 
     @Override
-    public void checkCanCreateTable(SystemSecurityContext context, CatalogSchemaTableName table, Map<String, Object> properties)
-    {
-    }
+    public void checkCanDropTable(SystemSecurityContext context, CatalogSchemaTableName table) {}
 
     @Override
-    public void checkCanDropTable(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanRenameTable(SystemSecurityContext context, CatalogSchemaTableName table, CatalogSchemaTableName newTable) {}
 
     @Override
-    public void checkCanRenameTable(SystemSecurityContext context, CatalogSchemaTableName table, CatalogSchemaTableName newTable)
-    {
-    }
+    public void checkCanSetTableProperties(SystemSecurityContext context, CatalogSchemaTableName table, Map<String, Optional<Object>> properties) {}
 
     @Override
-    public void checkCanSetTableProperties(SystemSecurityContext context, CatalogSchemaTableName table, Map<String, Object> properties)
-    {
-    }
+    public void checkCanSetTableComment(SystemSecurityContext context, CatalogSchemaTableName table) {}
 
     @Override
-    public void checkCanSetTableComment(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanSetViewComment(SystemSecurityContext context, CatalogSchemaTableName view) {}
 
     @Override
-    public void checkCanSetColumnComment(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanSetColumnComment(SystemSecurityContext context, CatalogSchemaTableName table) {}
 
     @Override
-    public void checkCanShowTables(SystemSecurityContext context, CatalogSchemaName schema)
-    {
-    }
+    public void checkCanShowTables(SystemSecurityContext context, CatalogSchemaName schema) {}
 
     @Override
     public Set<SchemaTableName> filterTables(SystemSecurityContext context, String catalogName, Set<SchemaTableName> tableNames)
@@ -205,9 +180,7 @@ public class AllowAllSystemAccessControl
     }
 
     @Override
-    public void checkCanShowColumns(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanShowColumns(SystemSecurityContext context, CatalogSchemaTableName table) {}
 
     @Override
     public Set<String> filterColumns(SystemSecurityContext context, CatalogSchemaTableName tableName, Set<String> columns)
@@ -216,179 +189,157 @@ public class AllowAllSystemAccessControl
     }
 
     @Override
-    public void checkCanAddColumn(SystemSecurityContext context, CatalogSchemaTableName table)
+    public Map<SchemaTableName, Set<String>> filterColumns(SystemSecurityContext context, String catalogName, Map<SchemaTableName, Set<String>> tableColumns)
     {
+        return tableColumns;
     }
 
     @Override
-    public void checkCanDropColumn(SystemSecurityContext context, CatalogSchemaTableName table)
+    public void checkCanAddColumn(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanDropColumn(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanRenameColumn(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanAlterColumn(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanSetTableAuthorization(SystemSecurityContext context, CatalogSchemaTableName table, TrinoPrincipal principal) {}
+
+    @Override
+    public void checkCanSelectFromColumns(SystemSecurityContext context, CatalogSchemaTableName table, Set<String> columns) {}
+
+    @Override
+    public void checkCanInsertIntoTable(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanDeleteFromTable(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanTruncateTable(SystemSecurityContext context, CatalogSchemaTableName table) {}
+
+    @Override
+    public void checkCanUpdateTableColumns(SystemSecurityContext securityContext, CatalogSchemaTableName table, Set<String> updatedColumnNames) {}
+
+    @Override
+    public void checkCanCreateView(SystemSecurityContext context, CatalogSchemaTableName view) {}
+
+    @Override
+    public void checkCanRenameView(SystemSecurityContext context, CatalogSchemaTableName view, CatalogSchemaTableName newView) {}
+
+    @Override
+    public void checkCanSetViewAuthorization(SystemSecurityContext context, CatalogSchemaTableName view, TrinoPrincipal principal) {}
+
+    @Override
+    public void checkCanDropView(SystemSecurityContext context, CatalogSchemaTableName view) {}
+
+    @Override
+    public void checkCanCreateViewWithSelectFromColumns(SystemSecurityContext context, CatalogSchemaTableName table, Set<String> columns) {}
+
+    @Override
+    public void checkCanCreateMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView, Map<String, Object> properties) {}
+
+    @Override
+    public void checkCanRefreshMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView) {}
+
+    @Override
+    public void checkCanDropMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView) {}
+
+    @Override
+    public void checkCanRenameMaterializedView(SystemSecurityContext context, CatalogSchemaTableName view, CatalogSchemaTableName newView) {}
+
+    @Override
+    public void checkCanSetMaterializedViewProperties(SystemSecurityContext context, CatalogSchemaTableName materializedView, Map<String, Optional<Object>> properties) {}
+
+    @Override
+    public void checkCanSetCatalogSessionProperty(SystemSecurityContext context, String catalogName, String propertyName) {}
+
+    @Override
+    public void checkCanGrantSchemaPrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaName schema, TrinoPrincipal grantee, boolean grantOption) {}
+
+    @Override
+    public void checkCanDenySchemaPrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaName schema, TrinoPrincipal grantee) {}
+
+    @Override
+    public void checkCanRevokeSchemaPrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaName schema, TrinoPrincipal revokee, boolean grantOption) {}
+
+    @Override
+    public void checkCanGrantTablePrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaTableName table, TrinoPrincipal grantee, boolean grantOption) {}
+
+    @Override
+    public void checkCanDenyTablePrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaTableName table, TrinoPrincipal grantee) {}
+
+    @Override
+    public void checkCanRevokeTablePrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaTableName table, TrinoPrincipal revokee, boolean grantOption) {}
+
+    @Override
+    public void checkCanGrantEntityPrivilege(SystemSecurityContext context, EntityPrivilege privilege, EntityKindAndName entity, TrinoPrincipal grantee, boolean grantOption) {}
+
+    @Override
+    public void checkCanDenyEntityPrivilege(SystemSecurityContext context, EntityPrivilege privilege, EntityKindAndName entity, TrinoPrincipal grantee) {}
+
+    @Override
+    public void checkCanRevokeEntityPrivilege(SystemSecurityContext context, EntityPrivilege privilege, EntityKindAndName entity, TrinoPrincipal revokee, boolean grantOption) {}
+
+    @Override
+    public void checkCanShowRoles(SystemSecurityContext context) {}
+
+    @Override
+    public void checkCanCreateRole(SystemSecurityContext context, String role, Optional<TrinoPrincipal> grantor) {}
+
+    @Override
+    public void checkCanDropRole(SystemSecurityContext context, String role) {}
+
+    @Override
+    public void checkCanGrantRoles(SystemSecurityContext context, Set<String> roles, Set<TrinoPrincipal> grantees, boolean adminOption, Optional<TrinoPrincipal> grantor) {}
+
+    @Override
+    public void checkCanRevokeRoles(SystemSecurityContext context, Set<String> roles, Set<TrinoPrincipal> grantees, boolean adminOption, Optional<TrinoPrincipal> grantor) {}
+
+    @Override
+    public void checkCanShowCurrentRoles(SystemSecurityContext context) {}
+
+    @Override
+    public void checkCanShowRoleGrants(SystemSecurityContext context) {}
+
+    @Override
+    public void checkCanExecuteProcedure(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName procedure) {}
+
+    @Override
+    public boolean canExecuteFunction(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName functionName)
     {
+        return true;
     }
 
     @Override
-    public void checkCanRenameColumn(SystemSecurityContext context, CatalogSchemaTableName table)
+    public boolean canCreateViewWithExecuteFunction(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName functionName)
     {
+        return true;
     }
 
     @Override
-    public void checkCanSetTableAuthorization(SystemSecurityContext context, CatalogSchemaTableName table, TrinoPrincipal principal)
+    public void checkCanExecuteTableProcedure(SystemSecurityContext systemSecurityContext, CatalogSchemaTableName table, String procedure) {}
+
+    @Override
+    public void checkCanShowFunctions(SystemSecurityContext context, CatalogSchemaName schema) {}
+
+    @Override
+    public Set<SchemaFunctionName> filterFunctions(SystemSecurityContext context, String catalogName, Set<SchemaFunctionName> functionNames)
     {
+        return functionNames;
     }
 
     @Override
-    public void checkCanSelectFromColumns(SystemSecurityContext context, CatalogSchemaTableName table, Set<String> columns)
-    {
-    }
+    public void checkCanCreateFunction(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName functionName) {}
 
     @Override
-    public void checkCanInsertIntoTable(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
+    public void checkCanDropFunction(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName functionName) {}
 
     @Override
-    public void checkCanDeleteFromTable(SystemSecurityContext context, CatalogSchemaTableName table)
-    {
-    }
-
-    @Override
-    public void checkCanUpdateTableColumns(SystemSecurityContext securityContext, CatalogSchemaTableName table, Set<String> updatedColumnNames)
-    {
-    }
-
-    @Override
-    public void checkCanCreateView(SystemSecurityContext context, CatalogSchemaTableName view)
-    {
-    }
-
-    @Override
-    public void checkCanRenameView(SystemSecurityContext context, CatalogSchemaTableName view, CatalogSchemaTableName newView)
-    {
-    }
-
-    @Override
-    public void checkCanSetViewAuthorization(SystemSecurityContext context, CatalogSchemaTableName view, TrinoPrincipal principal)
-    {
-    }
-
-    @Override
-    public void checkCanDropView(SystemSecurityContext context, CatalogSchemaTableName view)
-    {
-    }
-
-    @Override
-    public void checkCanCreateViewWithSelectFromColumns(SystemSecurityContext context, CatalogSchemaTableName table, Set<String> columns)
-    {
-    }
-
-    @Override
-    public void checkCanCreateMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView)
-    {
-    }
-
-    @Override
-    public void checkCanRefreshMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView)
-    {
-    }
-
-    @Override
-    public void checkCanDropMaterializedView(SystemSecurityContext context, CatalogSchemaTableName materializedView)
-    {
-    }
-
-    @Override
-    public void checkCanRenameMaterializedView(SystemSecurityContext context, CatalogSchemaTableName view, CatalogSchemaTableName newView)
-    {
-    }
-
-    @Override
-    public void checkCanGrantExecuteFunctionPrivilege(SystemSecurityContext context, String functionName, TrinoPrincipal grantee, boolean grantOption)
-    {
-    }
-
-    @Override
-    public void checkCanSetCatalogSessionProperty(SystemSecurityContext context, String catalogName, String propertyName)
-    {
-    }
-
-    @Override
-    public void checkCanGrantSchemaPrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaName schema, TrinoPrincipal grantee, boolean grantOption)
-    {
-    }
-
-    @Override
-    public void checkCanRevokeSchemaPrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaName schema, TrinoPrincipal revokee, boolean grantOption)
-    {
-    }
-
-    @Override
-    public void checkCanGrantTablePrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaTableName table, TrinoPrincipal grantee, boolean grantOption)
-    {
-    }
-
-    @Override
-    public void checkCanRevokeTablePrivilege(SystemSecurityContext context, Privilege privilege, CatalogSchemaTableName table, TrinoPrincipal revokee, boolean grantOption)
-    {
-    }
-
-    @Override
-    public void checkCanShowRoles(SystemSecurityContext context)
-    {
-    }
-
-    @Override
-    public void checkCanCreateRole(SystemSecurityContext context, String role, Optional<TrinoPrincipal> grantor)
-    {
-    }
-
-    @Override
-    public void checkCanDropRole(SystemSecurityContext context, String role)
-    {
-    }
-
-    @Override
-    public void checkCanGrantRoles(
-            SystemSecurityContext context,
-            Set<String> roles,
-            Set<TrinoPrincipal> grantees,
-            boolean adminOption,
-            Optional<TrinoPrincipal> grantor)
-    {
-    }
-
-    @Override
-    public void checkCanRevokeRoles(
-            SystemSecurityContext context,
-            Set<String> roles,
-            Set<TrinoPrincipal> grantees,
-            boolean adminOption,
-            Optional<TrinoPrincipal> grantor)
-    {
-    }
-
-    @Override
-    public void checkCanShowRoleAuthorizationDescriptors(SystemSecurityContext context)
-    {
-    }
-
-    @Override
-    public void checkCanShowCurrentRoles(SystemSecurityContext context)
-    {
-    }
-
-    @Override
-    public void checkCanShowRoleGrants(SystemSecurityContext context)
-    {
-    }
-
-    @Override
-    public void checkCanExecuteProcedure(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName procedure)
-    {
-    }
-
-    @Override
-    public void checkCanExecuteFunction(SystemSecurityContext systemSecurityContext, String functionName)
-    {
-    }
+    public void checkCanShowCreateFunction(SystemSecurityContext systemSecurityContext, CatalogSchemaRoutineName functionName) {}
 
     @Override
     public Iterable<EventListener> getEventListeners()
@@ -397,9 +348,9 @@ public class AllowAllSystemAccessControl
     }
 
     @Override
-    public Optional<ViewExpression> getRowFilter(SystemSecurityContext context, CatalogSchemaTableName tableName)
+    public List<ViewExpression> getRowFilters(SystemSecurityContext context, CatalogSchemaTableName tableName)
     {
-        return Optional.empty();
+        return emptyList();
     }
 
     @Override
@@ -407,4 +358,13 @@ public class AllowAllSystemAccessControl
     {
         return Optional.empty();
     }
+
+    @Override
+    public Map<ColumnSchema, ViewExpression> getColumnMasks(SystemSecurityContext context, CatalogSchemaTableName tableName, List<ColumnSchema> columns)
+    {
+        return ImmutableMap.of();
+    }
+
+    @Override
+    public void shutdown() {}
 }

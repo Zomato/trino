@@ -13,7 +13,6 @@
  */
 package io.trino.orc;
 
-import io.trino.metadata.Metadata;
 import io.trino.orc.metadata.CompressionKind;
 import io.trino.spi.Page;
 import io.trino.spi.type.StandardTypes;
@@ -27,13 +26,13 @@ import org.apache.hadoop.hive.serde2.Serializer;
 import org.apache.hadoop.hive.serde2.objectinspector.SettableStructObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.StructField;
 import org.apache.hadoop.io.Writable;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.HashMap;
 
 import static io.airlift.testing.Assertions.assertGreaterThan;
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
+import static io.airlift.testing.Assertions.assertGreaterThanOrEqual;
 import static io.trino.orc.OrcReader.INITIAL_BATCH_SIZE;
 import static io.trino.orc.OrcReader.MAX_BATCH_SIZE;
 import static io.trino.orc.OrcTester.Format.ORC_12;
@@ -42,12 +41,11 @@ import static io.trino.orc.OrcTester.createOrcRecordWriter;
 import static io.trino.orc.OrcTester.createSettableStructObjectInspector;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static org.testng.Assert.assertEquals;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestOrcReaderMemoryUsage
 {
-    private static final Metadata METADATA = createTestMetadataManager();
-
     @Test
     public void testVarcharTypeWithoutNulls()
             throws Exception
@@ -61,7 +59,7 @@ public class TestOrcReaderMemoryUsage
             long stripeReaderRetainedSize = reader.getCurrentStripeRetainedSizeInBytes();
             long streamReaderRetainedSize = reader.getStreamReaderRetainedSizeInBytes();
             long readerRetainedSize = reader.getRetainedSizeInBytes();
-            long readerSystemMemoryUsage = reader.getSystemMemoryUsage();
+            long readerMemoryUsage = reader.getMemoryUsage();
 
             while (true) {
                 Page page = reader.nextPage();
@@ -78,11 +76,11 @@ public class TestOrcReaderMemoryUsage
 
                 // StripeReader memory should increase after reading a block.
                 assertGreaterThan(reader.getCurrentStripeRetainedSizeInBytes(), stripeReaderRetainedSize);
-                // There are no local buffers needed.
-                assertEquals(reader.getStreamReaderRetainedSizeInBytes() - streamReaderRetainedSize, 0L);
-                // The total retained size and system memory usage should be greater than 0 byte because of the instance sizes.
+                // There may be some extra local buffers needed for dictionary data.
+                assertGreaterThanOrEqual(reader.getStreamReaderRetainedSizeInBytes(), streamReaderRetainedSize);
+                // The total retained size and memory usage should be greater than 0 byte because of the instance sizes.
                 assertGreaterThan(reader.getRetainedSizeInBytes() - readerRetainedSize, 0L);
-                assertGreaterThan(reader.getSystemMemoryUsage() - readerSystemMemoryUsage, 0L);
+                assertGreaterThan(reader.getMemoryUsage() - readerMemoryUsage, 0L);
             }
         }
         finally {
@@ -106,7 +104,7 @@ public class TestOrcReaderMemoryUsage
             long stripeReaderRetainedSize = reader.getCurrentStripeRetainedSizeInBytes();
             long streamReaderRetainedSize = reader.getStreamReaderRetainedSizeInBytes();
             long readerRetainedSize = reader.getRetainedSizeInBytes();
-            long readerSystemMemoryUsage = reader.getSystemMemoryUsage();
+            long readerMemoryUsage = reader.getMemoryUsage();
 
             while (true) {
                 Page page = reader.nextPage();
@@ -124,10 +122,10 @@ public class TestOrcReaderMemoryUsage
                 // StripeReader memory should increase after reading a block.
                 assertGreaterThan(reader.getCurrentStripeRetainedSizeInBytes(), stripeReaderRetainedSize);
                 // There are no local buffers needed.
-                assertEquals(reader.getStreamReaderRetainedSizeInBytes() - streamReaderRetainedSize, 0L);
-                // The total retained size and system memory usage should be strictly larger than 0L because of the instance sizes.
+                assertThat(reader.getStreamReaderRetainedSizeInBytes() - streamReaderRetainedSize).isEqualTo(0L);
+                // The total retained size and memory usage should be strictly larger than 0L because of the instance sizes.
                 assertGreaterThan(reader.getRetainedSizeInBytes() - readerRetainedSize, 0L);
-                assertGreaterThan(reader.getSystemMemoryUsage() - readerSystemMemoryUsage, 0L);
+                assertGreaterThan(reader.getMemoryUsage() - readerMemoryUsage, 0L);
             }
         }
         finally {
@@ -142,7 +140,7 @@ public class TestOrcReaderMemoryUsage
     public void testMapTypeWithNulls()
             throws Exception
     {
-        Type mapType = METADATA.getType(new TypeSignature(StandardTypes.MAP, TypeSignatureParameter.typeParameter(BIGINT.getTypeSignature()), TypeSignatureParameter.typeParameter(BIGINT.getTypeSignature())));
+        Type mapType = TESTING_TYPE_MANAGER.getType(new TypeSignature(StandardTypes.MAP, TypeSignatureParameter.typeParameter(BIGINT.getTypeSignature()), TypeSignatureParameter.typeParameter(BIGINT.getTypeSignature())));
 
         int rows = 10000;
         OrcRecordReader reader = null;
@@ -153,7 +151,7 @@ public class TestOrcReaderMemoryUsage
             long stripeReaderRetainedSize = reader.getCurrentStripeRetainedSizeInBytes();
             long streamReaderRetainedSize = reader.getStreamReaderRetainedSizeInBytes();
             long readerRetainedSize = reader.getRetainedSizeInBytes();
-            long readerSystemMemoryUsage = reader.getSystemMemoryUsage();
+            long readerMemoryUsage = reader.getMemoryUsage();
 
             while (true) {
                 Page page = reader.nextPage();
@@ -171,10 +169,10 @@ public class TestOrcReaderMemoryUsage
                 // StripeReader memory should increase after reading a block.
                 assertGreaterThan(reader.getCurrentStripeRetainedSizeInBytes(), stripeReaderRetainedSize);
                 // There are no local buffers needed.
-                assertEquals(reader.getStreamReaderRetainedSizeInBytes() - streamReaderRetainedSize, 0L);
-                // The total retained size and system memory usage should be strictly larger than 0L because of the instance sizes.
+                assertThat(reader.getStreamReaderRetainedSizeInBytes() - streamReaderRetainedSize).isEqualTo(0L);
+                // The total retained size and memory usage should be strictly larger than 0L because of the instance sizes.
                 assertGreaterThan(reader.getRetainedSizeInBytes() - readerRetainedSize, 0L);
-                assertGreaterThan(reader.getSystemMemoryUsage() - readerSystemMemoryUsage, 0L);
+                assertGreaterThan(reader.getMemoryUsage() - readerMemoryUsage, 0L);
             }
         }
         finally {
@@ -273,23 +271,23 @@ public class TestOrcReaderMemoryUsage
 
     private static void assertInitialRetainedSizes(OrcRecordReader reader, int rows)
     {
-        assertEquals(reader.getReaderRowCount(), rows);
-        assertEquals(reader.getReaderPosition(), 0);
-        assertEquals(reader.getCurrentStripeRetainedSizeInBytes(), 0);
+        assertThat(reader.getReaderRowCount()).isEqualTo(rows);
+        assertThat(reader.getReaderPosition()).isEqualTo(0);
+        assertThat(reader.getCurrentStripeRetainedSizeInBytes()).isEqualTo(0);
         // there will be object overheads
         assertGreaterThan(reader.getStreamReaderRetainedSizeInBytes(), 0L);
         // there will be object overheads
         assertGreaterThan(reader.getRetainedSizeInBytes(), 0L);
-        assertEquals(reader.getSystemMemoryUsage(), 0);
+        assertThat(reader.getMemoryUsage()).isEqualTo(0);
     }
 
     private static void assertClosedRetainedSizes(OrcRecordReader reader)
     {
-        assertEquals(reader.getCurrentStripeRetainedSizeInBytes(), 0);
+        assertThat(reader.getCurrentStripeRetainedSizeInBytes()).isEqualTo(0);
         // after close() we still account for the StreamReader instance sizes.
         assertGreaterThan(reader.getStreamReaderRetainedSizeInBytes(), 0L);
         // after close() we still account for the StreamReader instance sizes.
         assertGreaterThan(reader.getRetainedSizeInBytes(), 0L);
-        assertEquals(reader.getSystemMemoryUsage(), 0);
+        assertThat(reader.getMemoryUsage()).isEqualTo(0);
     }
 }

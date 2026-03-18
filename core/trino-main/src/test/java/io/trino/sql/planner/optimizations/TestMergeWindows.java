@@ -17,6 +17,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.spi.connector.SortOrder;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Comparison;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.RuleStatsRecorder;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.ExpectedValueProvider;
@@ -25,28 +30,34 @@ import io.trino.sql.planner.iterative.IterativeOptimizer;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.iterative.rule.GatherAndMergeWindows;
 import io.trino.sql.planner.iterative.rule.RemoveRedundantIdentityProjections;
-import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
+import io.trino.sql.planner.plan.FrameBoundType;
+import io.trino.sql.planner.plan.WindowFrameType;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.tree.FrameBound;
-import io.trino.sql.tree.WindowFrame;
 import org.intellij.lang.annotations.Language;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.ir.Comparison.Operator.EQUAL;
+import static io.trino.sql.ir.IrExpressions.not;
+import static io.trino.sql.planner.PlanOptimizers.columnPruningRules;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
-import static io.trino.sql.planner.assertions.PlanMatchPattern.anyNot;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
-import static io.trino.sql.planner.assertions.PlanMatchPattern.functionCall;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.specification;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.window;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.windowFunction;
+import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
 
 public class TestMergeWindows
         extends BasePlanTest
@@ -81,30 +92,21 @@ public class TestMergeWindows
                     DISCOUNT_ALIAS, "discount",
                     EXTENDEDPRICE_ALIAS, "extendedprice"));
 
-    private static final Optional<WindowFrame> COMMON_FRAME = Optional.of(new WindowFrame(
-            WindowFrame.Type.ROWS,
-            new FrameBound(FrameBound.Type.UNBOUNDED_PRECEDING),
-            Optional.of(new FrameBound(FrameBound.Type.CURRENT_ROW)),
-            ImmutableList.of(),
+    private static final WindowNode.Frame COMMON_FRAME = new WindowNode.Frame(
+            WindowFrameType.ROWS,
+            FrameBoundType.UNBOUNDED_PRECEDING,
             Optional.empty(),
             Optional.empty(),
+            FrameBoundType.CURRENT_ROW,
             Optional.empty(),
-            ImmutableList.of(),
-            ImmutableList.of()));
+            Optional.empty());
 
-    private static final Optional<WindowFrame> UNSPECIFIED_FRAME = Optional.empty();
-
-    private final ExpectedValueProvider<WindowNode.Specification> specificationA;
-    private final ExpectedValueProvider<WindowNode.Specification> specificationB;
+    private final ExpectedValueProvider<DataOrganizationSpecification> specificationA;
+    private final ExpectedValueProvider<DataOrganizationSpecification> specificationB;
 
     public TestMergeWindows()
     {
-        this(ImmutableMap.of());
-    }
-
-    public TestMergeWindows(Map<String, String> sessionProperties)
-    {
-        super(sessionProperties);
+        super(ImmutableMap.of());
 
         specificationA = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
@@ -156,14 +158,13 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
                                 anyTree(
                                         window(windowMatcherBuilder -> windowMatcherBuilder
                                                         .specification(specificationB)
-                                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                                anyNot(WindowNode.class,
-                                                        LINEITEM_TABLESCAN_DOQSS)))));  // should be anyTree(LINEITEM_TABLESCAN_DOQSS) but anyTree does not handle zero nodes case correctly
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DOQSS))));  // should be anyTree(LINEITEM_TABLESCAN_DOQSS) but anyTree does not handle zero nodes case correctly
 
         assertPlan(sql, pattern);
     }
@@ -181,12 +182,13 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationB)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                        LINEITEM_TABLESCAN_DOQSS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationB)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DOQSS)))));
     }
 
     @Test
@@ -202,16 +204,17 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS)))
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationB)
-                                                .addFunction(functionCall("nth_value", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS, "ONE"))),
-                                        project(
-                                                ImmutableMap.of("ONE", expression("CAST(expr AS bigint)")),
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationB)
+                                                        .addFunction(windowFunction("nth_value", ImmutableList.of(QUANTITY_ALIAS, "ONE"), COMMON_FRAME)),
                                                 project(
-                                                        ImmutableMap.of("expr", expression("1")),
-                                                        LINEITEM_TABLESCAN_DOQSS))))));
+                                                        ImmutableMap.of("ONE", expression(new Cast(new Reference(INTEGER, "expr"), BIGINT))),
+                                                        project(
+                                                                ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
+                                                                LINEITEM_TABLESCAN_DOQSS)))))));
     }
 
     @Test
@@ -235,15 +238,17 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationB)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                        filter(SHIPDATE_ALIAS + " IS NOT NULL",
-                                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                                .specification(specificationA)
-                                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                                        LINEITEM_TABLESCAN_DOQSS))))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationB)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                filter(not(getPlanTester().getPlannerContext().getMetadata(), new IsNull(new Reference(VARCHAR, SHIPDATE_ALIAS))),
+                                                        project(
+                                                                window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                                .specification(specificationA)
+                                                                                .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                                        LINEITEM_TABLESCAN_DOQSS))))))));
     }
 
     @Test
@@ -259,11 +264,11 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS)))
-                                        .addFunction(functionCall("nth_value", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS, "ONE")))
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                project(ImmutableMap.of("ONE", expression("CAST(expr AS bigint)")),
-                                        project(ImmutableMap.of("expr", expression("1")),
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("nth_value", ImmutableList.of(QUANTITY_ALIAS, "ONE"), COMMON_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(ImmutableMap.of("ONE", expression(new Cast(new Reference(INTEGER, "expr"), BIGINT))),
+                                        project(ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
                                                 LINEITEM_TABLESCAN_DOQS)))));
     }
 
@@ -286,24 +291,26 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("avg", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                filter(SHIPDATE_ALIAS + " IS NOT NULL",
-                                        window(windowMatcherBuilder -> windowMatcherBuilder
-                                                        .specification(specificationA)
-                                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                                LINEITEM_TABLESCAN_DOQSS)))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("avg", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(
+                                        filter(not(getPlanTester().getPlannerContext().getMetadata(), new IsNull(new Reference(VARCHAR, SHIPDATE_ALIAS))),
+                                                project(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(specificationA)
+                                                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                                LINEITEM_TABLESCAN_DOQSS)))))));
     }
 
     @Test
     public void testIdenticalWindowSpecificationsDefaultFrame()
     {
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.ASC_NULLS_LAST));
 
-        ExpectedValueProvider<WindowNode.Specification> specificationD = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationD = specification(
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableList.of(SHIPDATE_ALIAS),
                 ImmutableMap.of(SHIPDATE_ALIAS, SortOrder.ASC_NULLS_LAST));
@@ -318,43 +325,40 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationC)
-                                        .addFunction(functionCall("sum", UNSPECIFIED_FRAME, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("sum", UNSPECIFIED_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationD)
-                                                .addFunction(functionCall("sum", UNSPECIFIED_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                        LINEITEM_TABLESCAN_DOQSS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), DEFAULT_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), DEFAULT_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationD)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), DEFAULT_FRAME)),
+                                                LINEITEM_TABLESCAN_DOQSS)))));
     }
 
     @Test
     public void testMergeDifferentFrames()
     {
-        Optional<WindowFrame> frameC = Optional.of(new WindowFrame(
-                WindowFrame.Type.ROWS,
-                new FrameBound(FrameBound.Type.UNBOUNDED_PRECEDING),
-                Optional.of(new FrameBound(FrameBound.Type.CURRENT_ROW)),
-                ImmutableList.of(),
+        WindowNode.Frame frameC = new WindowNode.Frame(
+                WindowFrameType.ROWS,
+                FrameBoundType.UNBOUNDED_PRECEDING,
                 Optional.empty(),
                 Optional.empty(),
+                FrameBoundType.CURRENT_ROW,
                 Optional.empty(),
-                ImmutableList.of(),
-                ImmutableList.of()));
+                Optional.empty());
 
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.ASC_NULLS_LAST));
 
-        Optional<WindowFrame> frameD = Optional.of(new WindowFrame(
-                WindowFrame.Type.ROWS,
-                new FrameBound(FrameBound.Type.CURRENT_ROW),
-                Optional.of(new FrameBound(FrameBound.Type.UNBOUNDED_FOLLOWING)),
-                ImmutableList.of(),
+        WindowNode.Frame frameD = new WindowNode.Frame(
+                WindowFrameType.ROWS,
+                FrameBoundType.CURRENT_ROW,
                 Optional.empty(),
                 Optional.empty(),
+                FrameBoundType.UNBOUNDED_FOLLOWING,
                 Optional.empty(),
-                ImmutableList.of(),
-                ImmutableList.of()));
+                Optional.empty());
 
         @Language("SQL") String sql = "SELECT " +
                 "SUM(quantity) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_quantity_C, " +
@@ -366,27 +370,25 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationC)
-                                        .addFunction(functionCall("avg", frameD, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("sum", frameC, ImmutableList.of(DISCOUNT_ALIAS)))
-                                        .addFunction(functionCall("sum", frameC, ImmutableList.of(QUANTITY_ALIAS))),
+                                        .addFunction(windowFunction("avg", ImmutableList.of(QUANTITY_ALIAS), frameD))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), frameC))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), frameC)),
                                 LINEITEM_TABLESCAN_DOQS)));
     }
 
     @Test
     public void testMergeDifferentFramesWithDefault()
     {
-        Optional<WindowFrame> frameD = Optional.of(new WindowFrame(
-                WindowFrame.Type.ROWS,
-                new FrameBound(FrameBound.Type.CURRENT_ROW),
-                Optional.of(new FrameBound(FrameBound.Type.UNBOUNDED_FOLLOWING)),
-                ImmutableList.of(),
+        WindowNode.Frame frameD = new WindowNode.Frame(
+                WindowFrameType.ROWS,
+                FrameBoundType.CURRENT_ROW,
                 Optional.empty(),
                 Optional.empty(),
+                FrameBoundType.UNBOUNDED_FOLLOWING,
                 Optional.empty(),
-                ImmutableList.of(),
-                ImmutableList.of()));
+                Optional.empty());
 
-        ExpectedValueProvider<WindowNode.Specification> specificationD = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationD = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.ASC_NULLS_LAST));
@@ -401,9 +403,9 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationD)
-                                        .addFunction(functionCall("avg", frameD, ImmutableList.of(QUANTITY_ALIAS)))
-                                        .addFunction(functionCall("sum", UNSPECIFIED_FRAME, ImmutableList.of(DISCOUNT_ALIAS)))
-                                        .addFunction(functionCall("sum", UNSPECIFIED_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
+                                        .addFunction(windowFunction("avg", ImmutableList.of(QUANTITY_ALIAS), frameD))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), DEFAULT_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), DEFAULT_FRAME)),
                                 LINEITEM_TABLESCAN_DOQS)));
     }
 
@@ -428,12 +430,12 @@ public class TestMergeWindows
                 ")" +
                 "SELECT * FROM foo, bar WHERE foo.a = bar.b";
 
-        ExpectedValueProvider<WindowNode.Specification> leftSpecification = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> leftSpecification = specification(
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableList.of(SHIPDATE_ALIAS, QUANTITY_ALIAS),
                 ImmutableMap.of(SHIPDATE_ALIAS, SortOrder.ASC_NULLS_LAST, QUANTITY_ALIAS, SortOrder.DESC_NULLS_LAST));
 
-        ExpectedValueProvider<WindowNode.Specification> rightSpecification = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> rightSpecification = specification(
                 ImmutableList.of(rOrderkeyAlias),
                 ImmutableList.of(rShipdateAlias, rQuantityAlias),
                 ImmutableMap.of(rShipdateAlias, SortOrder.ASC_NULLS_LAST, rQuantityAlias, SortOrder.DESC_NULLS_LAST));
@@ -447,7 +449,7 @@ public class TestMergeWindows
         leftTableScanBuilder.put(QUANTITY_ALIAS, "quantity");
         leftTableScanBuilder.put(SHIPDATE_ALIAS, "shipdate");
 
-        PlanMatchPattern leftTableScan = tableScan("lineitem", leftTableScanBuilder.build());
+        PlanMatchPattern leftTableScan = tableScan("lineitem", leftTableScanBuilder.buildOrThrow());
 
         PlanMatchPattern rightTableScan = tableScan(
                 "lineitem",
@@ -460,20 +462,20 @@ public class TestMergeWindows
 
         assertUnitPlan(sql,
                 anyTree(
-                        filter("SUM = AVG",
-                                join(JoinNode.Type.INNER, ImmutableList.of(),
-                                        any(
-                                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                                .specification(leftSpecification)
-                                                                .addFunction("SUM", functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                                        any(
-                                                                leftTableScan))),
-                                        any(
-                                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                                .specification(rightSpecification)
-                                                                .addFunction("AVG", functionCall("avg", COMMON_FRAME, ImmutableList.of(rQuantityAlias))),
-                                                        any(
-                                                                rightTableScan)))))));
+                        filter(new Comparison(EQUAL, new Reference(BIGINT, "SUM"), new Reference(BIGINT, "AVG")),
+                                join(INNER, builder -> builder
+                                        .left(
+                                                any(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(leftSpecification)
+                                                                        .addFunction("SUM", windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                                any(leftTableScan))))
+                                        .right(
+                                                any(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(rightSpecification)
+                                                                        .addFunction("AVG", windowFunction("avg", ImmutableList.of(rQuantityAlias), COMMON_FRAME)),
+                                                                any(rightTableScan))))))));
     }
 
     @Test
@@ -484,7 +486,7 @@ public class TestMergeWindows
                 "SUM(quantity) over (PARTITION BY quantity ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_quantity_C " +
                 "FROM lineitem";
 
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(QUANTITY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.ASC_NULLS_LAST));
@@ -493,11 +495,12 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationC)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                        LINEITEM_TABLESCAN_DOQS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationC)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DOQS)))));
     }
 
     @Test
@@ -508,7 +511,7 @@ public class TestMergeWindows
                 "SUM(quantity) OVER (PARTITION BY suppkey ORDER BY quantity ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_quantity_C " +
                 "FROM lineitem";
 
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(QUANTITY_ALIAS),
                 ImmutableMap.of(QUANTITY_ALIAS, SortOrder.ASC_NULLS_LAST));
@@ -517,11 +520,12 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationC)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationA)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                        LINEITEM_TABLESCAN_DOQS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationA)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DOQS)))));
     }
 
     @Test
@@ -533,7 +537,7 @@ public class TestMergeWindows
                 "SUM(discount) over (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_discount_A " +
                 "FROM lineitem";
 
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.DESC_NULLS_LAST));
@@ -542,12 +546,13 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationC)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationA)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(EXTENDEDPRICE_ALIAS)))
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                        LINEITEM_TABLESCAN_DEOQS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationA)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(EXTENDEDPRICE_ALIAS), COMMON_FRAME))
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DEOQS)))));
     }
 
     @Test
@@ -559,7 +564,7 @@ public class TestMergeWindows
                 "SUM(discount) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_discount_A " +
                 "FROM lineitem";
 
-        ExpectedValueProvider<WindowNode.Specification> specificationC = specification(
+        ExpectedValueProvider<DataOrganizationSpecification> specificationC = specification(
                 ImmutableList.of(SUPPKEY_ALIAS),
                 ImmutableList.of(ORDERKEY_ALIAS),
                 ImmutableMap.of(ORDERKEY_ALIAS, SortOrder.ASC_NULLS_FIRST));
@@ -568,28 +573,29 @@ public class TestMergeWindows
                 anyTree(
                         window(windowMatcherBuilder -> windowMatcherBuilder
                                         .specification(specificationA)
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(EXTENDEDPRICE_ALIAS)))
-                                        .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(DISCOUNT_ALIAS))),
-                                window(windowMatcherBuilder -> windowMatcherBuilder
-                                                .specification(specificationC)
-                                                .addFunction(functionCall("sum", COMMON_FRAME, ImmutableList.of(QUANTITY_ALIAS))),
-                                        LINEITEM_TABLESCAN_DEOQS))));
+                                        .addFunction(windowFunction("sum", ImmutableList.of(EXTENDEDPRICE_ALIAS), COMMON_FRAME))
+                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationC)
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                LINEITEM_TABLESCAN_DEOQS)))));
     }
 
     private void assertUnitPlan(@Language("SQL") String sql, PlanMatchPattern pattern)
     {
         List<PlanOptimizer> optimizers = ImmutableList.of(
-                new UnaliasSymbolReferences(getQueryRunner().getMetadata()),
+                new UnaliasSymbolReferences(),
                 new IterativeOptimizer(
-                        getQueryRunner().getMetadata(),
+                        getPlanTester().getPlannerContext(),
                         new RuleStatsRecorder(),
-                        getQueryRunner().getStatsCalculator(),
-                        getQueryRunner().getEstimatedExchangesCostCalculator(),
+                        getPlanTester().getStatsCalculator(),
+                        getPlanTester().getEstimatedExchangesCostCalculator(),
                         ImmutableSet.<Rule<?>>builder()
                                 .add(new RemoveRedundantIdentityProjections())
                                 .addAll(GatherAndMergeWindows.rules())
-                                .build()),
-                new PruneUnreferencedOutputs(getQueryRunner().getMetadata()));
+                                .addAll(columnPruningRules(getPlanTester().getPlannerContext().getMetadata()))
+                                .build()));
         assertPlan(sql, pattern, optimizers);
     }
 }

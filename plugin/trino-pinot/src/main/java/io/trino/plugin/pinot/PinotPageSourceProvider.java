@@ -13,10 +13,11 @@
  */
 package io.trino.plugin.pinot;
 
+import com.google.inject.Inject;
 import io.trino.plugin.pinot.client.PinotClient;
-import io.trino.plugin.pinot.client.PinotQueryClient;
+import io.trino.plugin.pinot.client.PinotDataFetcher;
 import io.trino.plugin.pinot.query.DynamicTable;
-import io.trino.plugin.pinot.query.PinotQuery;
+import io.trino.plugin.pinot.query.PinotQueryInfo;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
@@ -25,8 +26,6 @@ import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
-
-import javax.inject.Inject;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -38,24 +37,23 @@ import static java.util.Objects.requireNonNull;
 public class PinotPageSourceProvider
         implements ConnectorPageSourceProvider
 {
-    private final PinotQueryClient pinotQueryClient;
     private final PinotClient clusterInfoFetcher;
     private final int limitForSegmentQueries;
     private final int limitForBrokerQueries;
-    private final int estimatedNonNumericColumnSize;
+    private final long targetSegmentPageSizeBytes;
+    private final PinotDataFetcher.Factory pinotDataFetcherFactory;
 
     @Inject
     public PinotPageSourceProvider(
             PinotConfig pinotConfig,
             PinotClient clusterInfoFetcher,
-            PinotQueryClient pinotQueryClient)
+            PinotDataFetcher.Factory pinotDataFetcherFactory)
     {
-        requireNonNull(pinotConfig, "pinotConfig is null");
-        this.pinotQueryClient = requireNonNull(pinotQueryClient, "pinotQueryClient is null");
         this.clusterInfoFetcher = requireNonNull(clusterInfoFetcher, "clusterInfoFetcher is null");
-        this.limitForSegmentQueries = pinotConfig.getMaxRowsPerSplitForSegmentQueries();
+        this.pinotDataFetcherFactory = requireNonNull(pinotDataFetcherFactory, "pinotDataFetcherFactory is null");
+        this.limitForSegmentQueries = pinotDataFetcherFactory.getRowLimit();
         this.limitForBrokerQueries = pinotConfig.getMaxRowsForBrokerQueries();
-        estimatedNonNumericColumnSize = pinotConfig.getEstimatedSizeInBytesForNonNumericColumn();
+        this.targetSegmentPageSizeBytes = pinotConfig.getTargetSegmentPageSize().toBytes();
     }
 
     @Override
@@ -76,33 +74,31 @@ public class PinotPageSourceProvider
             handles.add((PinotColumnHandle) handle);
         }
         PinotTableHandle pinotTableHandle = (PinotTableHandle) tableHandle;
-        String query = generatePql(pinotTableHandle, handles, pinotSplit.getSuffix(), pinotSplit.getTimePredicate(), limitForSegmentQueries);
 
         switch (pinotSplit.getSplitType()) {
             case SEGMENT:
+                String segmentQuery = generatePql(pinotTableHandle, handles, pinotSplit.getSuffix(), pinotSplit.getTimePredicate(), limitForSegmentQueries);
+                PinotDataFetcher pinotDataFetcher = pinotDataFetcherFactory.create(segmentQuery, pinotSplit);
                 return new PinotSegmentPageSource(
-                        session,
-                        estimatedNonNumericColumnSize,
-                        limitForSegmentQueries,
-                        this.pinotQueryClient,
-                        pinotSplit,
+                        targetSegmentPageSizeBytes,
                         handles,
-                        query);
+                        pinotDataFetcher);
             case BROKER:
-                PinotQuery pinotQuery;
-                if (pinotTableHandle.getQuery().isPresent()) {
-                    DynamicTable dynamicTable = pinotTableHandle.getQuery().get();
-                    pinotQuery = new PinotQuery(dynamicTable.getTableName(),
-                            extractPql(dynamicTable, pinotTableHandle.getConstraint(), handles),
-                            dynamicTable.getGroupingColumns().size());
+                PinotQueryInfo pinotQueryInfo;
+                if (pinotTableHandle.query().isPresent()) {
+                    DynamicTable dynamicTable = pinotTableHandle.query().get();
+                    pinotQueryInfo = new PinotQueryInfo(dynamicTable.tableName(),
+                            extractPql(dynamicTable, pinotTableHandle.constraint()),
+                            dynamicTable.groupingColumns().size());
                 }
                 else {
-                    pinotQuery = new PinotQuery(pinotTableHandle.getTableName(), query, 0);
+                    String brokerQuery = generatePql(pinotTableHandle, handles, pinotSplit.getSuffix(), pinotSplit.getTimePredicate(), limitForSegmentQueries);
+                    pinotQueryInfo = new PinotQueryInfo(pinotTableHandle.tableName(), brokerQuery, 0);
                 }
 
                 return new PinotBrokerPageSource(
                         session,
-                        pinotQuery,
+                        pinotQueryInfo,
                         handles,
                         clusterInfoFetcher,
                         limitForBrokerQueries);

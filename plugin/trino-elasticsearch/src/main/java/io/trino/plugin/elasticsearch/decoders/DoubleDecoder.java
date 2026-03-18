@@ -47,12 +47,16 @@ public class DoubleDecoder
         }
 
         double decoded;
-        if (value instanceof Number) {
-            decoded = ((Number) value).doubleValue();
+        if (value instanceof Number number) {
+            decoded = number.doubleValue();
         }
-        else if (value instanceof String) {
+        else if (value instanceof String stringValue) {
+            if (stringValue.isEmpty()) {
+                output.appendNull();
+                return;
+            }
             try {
-                decoded = Double.parseDouble((String) value);
+                decoded = Double.parseDouble(stringValue);
             }
             catch (NumberFormatException e) {
                 throw new TrinoException(TYPE_MISMATCH, format("Cannot parse value for field '%s' as DOUBLE: %s", path, value));

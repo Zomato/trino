@@ -13,115 +13,96 @@
  */
 package io.trino.operator;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
-import io.trino.operator.aggregation.TypedSet;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
+import io.trino.sql.planner.DynamicFilterSourceConsumer;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
-import io.trino.type.BlockTypeOperators;
-import io.trino.type.BlockTypeOperators.BlockPositionComparison;
 
-import javax.annotation.Nullable;
-
+import java.util.Arrays;
 import java.util.List;
-import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
-import static io.trino.operator.aggregation.TypedSet.createEqualityTypedSet;
-import static io.trino.spi.predicate.Range.range;
-import static io.trino.spi.type.DoubleType.DOUBLE;
-import static io.trino.spi.type.RealType.REAL;
-import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
-import static io.trino.spi.type.TypeUtils.readNativeValue;
-import static java.lang.String.format;
+import static java.util.Arrays.stream;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toSet;
 
 /**
- * This operator acts as a simple "pass-through" pipe, while saving its input pages.
- * The collected pages' value are used for creating a run-time filtering constraint (for probe-side table scan in an inner join).
+ * This operator acts as a simple "pass-through" pipe, while saving a summary of input pages.
+ * The collected values are used for creating a run-time filtering constraint (for probe-side table scan in an inner join).
  * We record all values for the run-time filter only for small build-side pages (which should be the case when using "broadcast" join).
- * For large inputs on build side, we can optionally record the min and max values per channel for orderable types (except Double and Real).
+ * For large inputs on the build side, we can optionally record the min and max values per channel for orderable types (except Double and Real).
  */
 public class DynamicFilterSourceOperator
         implements Operator
 {
-    private static final int EXPECTED_BLOCK_BUILDER_SIZE = 8;
-
-    public static class Channel
-    {
-        private final DynamicFilterId filterId;
-        private final Type type;
-        private final int index;
-
-        public Channel(DynamicFilterId filterId, Type type, int index)
-        {
-            this.filterId = filterId;
-            this.type = type;
-            this.index = index;
-        }
-    }
+    public record Channel(DynamicFilterId filterId, Type type, int index) {}
 
     public static class DynamicFilterSourceOperatorFactory
             implements OperatorFactory
     {
         private final int operatorId;
         private final PlanNodeId planNodeId;
-        private final Consumer<TupleDomain<DynamicFilterId>> dynamicPredicateConsumer;
+        private final DynamicFilterSourceConsumer dynamicPredicateConsumer;
         private final List<Channel> channels;
-        private final int maxDisinctValues;
+        private final int maxDistinctValues;
         private final DataSize maxFilterSize;
         private final int minMaxCollectionLimit;
-        private final BlockTypeOperators blockTypeOperators;
+        private final TypeOperators typeOperators;
 
         private boolean closed;
+        private int createdOperatorsCount;
 
         public DynamicFilterSourceOperatorFactory(
                 int operatorId,
                 PlanNodeId planNodeId,
-                Consumer<TupleDomain<DynamicFilterId>> dynamicPredicateConsumer,
+                DynamicFilterSourceConsumer dynamicPredicateConsumer,
                 List<Channel> channels,
-                int maxDisinctValues,
+                int maxDistinctValues,
                 DataSize maxFilterSize,
                 int minMaxCollectionLimit,
-                BlockTypeOperators blockTypeOperators)
+                TypeOperators typeOperators)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
             this.dynamicPredicateConsumer = requireNonNull(dynamicPredicateConsumer, "dynamicPredicateConsumer is null");
             this.channels = requireNonNull(channels, "channels is null");
-            verify(channels.stream().map(channel -> channel.filterId).collect(toSet()).size() == channels.size(),
+            verify(channels.stream().map(Channel::filterId).collect(toSet()).size() == channels.size(),
                     "duplicate dynamic filters are not allowed");
-            verify(channels.stream().map(channel -> channel.index).collect(toSet()).size() == channels.size(),
+            verify(channels.stream().map(Channel::index).collect(toSet()).size() == channels.size(),
                     "duplicate channel indices are not allowed");
-            this.maxDisinctValues = maxDisinctValues;
+            this.maxDistinctValues = maxDistinctValues;
             this.maxFilterSize = maxFilterSize;
             this.minMaxCollectionLimit = minMaxCollectionLimit;
-            this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
+            this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         }
 
         @Override
         public Operator createOperator(DriverContext driverContext)
         {
             checkState(!closed, "Factory is already closed");
-            return new DynamicFilterSourceOperator(
-                    driverContext.addOperatorContext(operatorId, planNodeId, DynamicFilterSourceOperator.class.getSimpleName()),
-                    dynamicPredicateConsumer,
-                    channels,
-                    planNodeId,
-                    maxDisinctValues,
-                    maxFilterSize,
-                    minMaxCollectionLimit,
-                    blockTypeOperators);
+            createdOperatorsCount++;
+            OperatorContext operatorContext = driverContext.addOperatorContext(operatorId, planNodeId, DynamicFilterSourceOperator.class.getSimpleName());
+            if (!dynamicPredicateConsumer.isDomainCollectionComplete()) {
+                return new DynamicFilterSourceOperator(
+                        operatorContext,
+                        dynamicPredicateConsumer,
+                        channels,
+                        maxDistinctValues,
+                        maxFilterSize,
+                        minMaxCollectionLimit,
+                        typeOperators);
+            }
+            // Return a pass-through operator which adds little overhead
+            return new PassthroughDynamicFilterSourceOperator(operatorContext);
         }
 
         @Override
@@ -129,84 +110,85 @@ public class DynamicFilterSourceOperator
         {
             checkState(!closed, "Factory is already closed");
             closed = true;
+            dynamicPredicateConsumer.setPartitionCount(createdOperatorsCount);
         }
 
         @Override
         public OperatorFactory duplicate()
         {
-            throw new UnsupportedOperationException("duplicate() is not supported for DynamicFilterSourceOperatorFactory");
+            // A duplicate factory may be required for DynamicFilterSourceOperatorFactory in fault-tolerant execution mode
+            // by LocalExecutionPlanner#addLookupOuterDrivers to add a new driver to output the unmatched rows in an outer join.
+            // Since the logic for tracking partitions count for dynamicPredicateConsumer requires there to be only one DynamicFilterSourceOperatorFactory,
+            // we turn off dynamic filtering and provide a duplicate factory which will act as pass through to allow the query to succeed.
+            dynamicPredicateConsumer.addPartition(TupleDomain.all());
+            return new DynamicFilterSourceOperatorFactory(
+                    operatorId,
+                    planNodeId,
+                    new DynamicFilterSourceConsumer() {
+                        @Override
+                        public void addPartition(TupleDomain<DynamicFilterId> tupleDomain)
+                        {
+                            throw new UnsupportedOperationException();
+                        }
+
+                        @Override
+                        public void setPartitionCount(int partitionCount) {}
+
+                        @Override
+                        public boolean isDomainCollectionComplete()
+                        {
+                            return true;
+                        }
+                    },
+                    channels,
+                    maxDistinctValues,
+                    maxFilterSize,
+                    minMaxCollectionLimit,
+                    typeOperators);
         }
     }
 
     private final OperatorContext context;
+    private final LocalMemoryContext userMemoryContext;
     private boolean finished;
     private Page current;
-    private final Consumer<TupleDomain<DynamicFilterId>> dynamicPredicateConsumer;
-    private final int maxDistinctValues;
-    private final long maxFilterSizeInBytes;
+    private final DynamicFilterSourceConsumer dynamicPredicateConsumer;
 
     private final List<Channel> channels;
-    private final List<Integer> minMaxChannels;
-    private final List<BlockPositionComparison> minMaxComparisons;
-
-    // May be dropped if the predicate becomes too large.
-    @Nullable
-    private BlockBuilder[] blockBuilders;
-    @Nullable
-    private TypedSet[] valueSets;
+    private final JoinDomainBuilder[] joinDomainBuilders;
 
     private int minMaxCollectionLimit;
-    @Nullable
-    private Block[] minValues;
-    @Nullable
-    private Block[] maxValues;
+    private boolean isDomainCollectionComplete;
 
     private DynamicFilterSourceOperator(
             OperatorContext context,
-            Consumer<TupleDomain<DynamicFilterId>> dynamicPredicateConsumer,
+            DynamicFilterSourceConsumer dynamicPredicateConsumer,
             List<Channel> channels,
-            PlanNodeId planNodeId,
             int maxDistinctValues,
             DataSize maxFilterSize,
             int minMaxCollectionLimit,
-            BlockTypeOperators blockTypeOperators)
+            TypeOperators typeOperators)
     {
         this.context = requireNonNull(context, "context is null");
-        this.maxDistinctValues = maxDistinctValues;
-        this.maxFilterSizeInBytes = maxFilterSize.toBytes();
-
+        this.userMemoryContext = context.localUserMemoryContext();
+        this.minMaxCollectionLimit = minMaxCollectionLimit;
         this.dynamicPredicateConsumer = requireNonNull(dynamicPredicateConsumer, "dynamicPredicateConsumer is null");
         this.channels = requireNonNull(channels, "channels is null");
 
-        this.blockBuilders = new BlockBuilder[channels.size()];
-        this.valueSets = new TypedSet[channels.size()];
-        ImmutableList.Builder<Integer> minMaxChannelsBuilder = ImmutableList.builder();
-        ImmutableList.Builder<BlockPositionComparison> minMaxComparisonsBuilder = ImmutableList.builder();
-        for (int channelIndex = 0; channelIndex < channels.size(); ++channelIndex) {
-            Type type = channels.get(channelIndex).type;
-            // Skipping DOUBLE and REAL in collectMinMaxValues to avoid dealing with NaN values
-            if (minMaxCollectionLimit > 0 && type.isOrderable() && type != DOUBLE && type != REAL) {
-                minMaxChannelsBuilder.add(channelIndex);
-                minMaxComparisonsBuilder.add(blockTypeOperators.getComparisonUnorderedLastOperator(type));
-            }
-            this.blockBuilders[channelIndex] = type.createBlockBuilder(null, EXPECTED_BLOCK_BUILDER_SIZE);
-            this.valueSets[channelIndex] = createEqualityTypedSet(
-                    type,
-                    blockTypeOperators.getEqualOperator(type),
-                    blockTypeOperators.getHashCodeOperator(type),
-                    blockBuilders[channelIndex],
-                    EXPECTED_BLOCK_BUILDER_SIZE,
-                    format("DynamicFilterSourceOperator_%s_%d", planNodeId, channelIndex),
-                    true);
-        }
+        this.joinDomainBuilders = channels.stream()
+                .map(Channel::type)
+                .map(type -> new JoinDomainBuilder(
+                        type,
+                        maxDistinctValues,
+                        maxFilterSize,
+                        minMaxCollectionLimit > 0,
+                        this::finishDomainCollectionIfNecessary,
+                        typeOperators))
+                .toArray(JoinDomainBuilder[]::new);
 
-        this.minMaxCollectionLimit = minMaxCollectionLimit;
-        this.minMaxChannels = minMaxChannelsBuilder.build();
-        if (!minMaxChannels.isEmpty()) {
-            this.minValues = new Block[channels.size()];
-            this.maxValues = new Block[channels.size()];
-        }
-        this.minMaxComparisons = minMaxComparisonsBuilder.build();
+        userMemoryContext.setBytes(stream(joinDomainBuilders)
+                .mapToLong(JoinDomainBuilder::getRetainedSizeInBytes)
+                .sum());
     }
 
     @Override
@@ -226,124 +208,32 @@ public class DynamicFilterSourceOperator
     {
         verify(!finished, "DynamicFilterSourceOperator: addInput() may not be called after finish()");
         current = page;
-        if (valueSets == null) {
-            if (minValues == null) {
-                // there are too many rows to collect min/max range
-                return;
-            }
+
+        if (isDomainCollectionComplete) {
+            return;
+        }
+
+        if (minMaxCollectionLimit >= 0) {
             minMaxCollectionLimit -= page.getPositionCount();
             if (minMaxCollectionLimit < 0) {
-                handleMinMaxCollectionLimitExceeded();
+                for (int channelIndex = 0; channelIndex < channels.size(); channelIndex++) {
+                    joinDomainBuilders[channelIndex].disableMinMax();
+                }
+                finishDomainCollectionIfNecessary();
+            }
+        }
+
+        // Collect only the columns which are relevant for the JOIN.
+        long retainedSize = 0;
+        for (int channelIndex = 0; channelIndex < channels.size(); ++channelIndex) {
+            Block block = page.getBlock(channels.get(channelIndex).index());
+            joinDomainBuilders[channelIndex].add(block);
+            if (isDomainCollectionComplete) {
                 return;
             }
-            // the predicate became too large, record only min and max values for each orderable channel
-            for (int i = 0; i < minMaxChannels.size(); i++) {
-                Integer channelIndex = minMaxChannels.get(i);
-                BlockPositionComparison comparison = minMaxComparisons.get(i);
-                Block block = page.getBlock(channels.get(channelIndex).index);
-                updateMinMaxValues(block, channelIndex, comparison);
-            }
-            return;
+            retainedSize += joinDomainBuilders[channelIndex].getRetainedSizeInBytes();
         }
-        minMaxCollectionLimit -= page.getPositionCount();
-        // TODO: we should account for the memory used for collecting build-side values using MemoryContext
-        long filterSizeInBytes = 0;
-        int filterMaxDistinctValues = 0;
-        // Collect only the columns which are relevant for the JOIN.
-        for (int channelIndex = 0; channelIndex < channels.size(); ++channelIndex) {
-            Block block = page.getBlock(channels.get(channelIndex).index);
-            TypedSet valueSet = valueSets[channelIndex];
-            for (int position = 0; position < block.getPositionCount(); ++position) {
-                valueSet.add(block, position);
-            }
-            filterSizeInBytes += valueSet.getRetainedSizeInBytes();
-            filterMaxDistinctValues = Math.max(filterMaxDistinctValues, valueSet.size());
-        }
-        if (filterMaxDistinctValues > maxDistinctValues || filterSizeInBytes > maxFilterSizeInBytes) {
-            // The whole filter (summed over all columns) exceeds maxFilterSizeInBytes or a column contains too many distinct values
-            handleTooLargePredicate();
-        }
-    }
-
-    private void handleTooLargePredicate()
-    {
-        // The resulting predicate is too large
-        if (minMaxChannels.isEmpty()) {
-            // allow all probe-side values to be read.
-            dynamicPredicateConsumer.accept(TupleDomain.all());
-        }
-        else {
-            if (minMaxCollectionLimit < 0) {
-                handleMinMaxCollectionLimitExceeded();
-            }
-            else {
-                // convert to min/max per column for orderable types
-                for (int i = 0; i < minMaxChannels.size(); i++) {
-                    Integer channelIndex = minMaxChannels.get(i);
-                    BlockPositionComparison comparison = minMaxComparisons.get(i);
-                    Block block = blockBuilders[channelIndex].build();
-                    updateMinMaxValues(block, channelIndex, comparison);
-                }
-            }
-        }
-        // Drop references to collected values.
-        valueSets = null;
-        blockBuilders = null;
-    }
-
-    private void handleMinMaxCollectionLimitExceeded()
-    {
-        // allow all probe-side values to be read.
-        dynamicPredicateConsumer.accept(TupleDomain.all());
-        // Drop references to collected values.
-        minValues = null;
-        maxValues = null;
-    }
-
-    private void updateMinMaxValues(Block block, int channelIndex, BlockPositionComparison comparison)
-    {
-        checkState(minValues != null && maxValues != null);
-        int minValuePosition = -1;
-        int maxValuePosition = -1;
-
-        for (int position = 0; position < block.getPositionCount(); ++position) {
-            if (block.isNull(position)) {
-                continue;
-            }
-            if (minValuePosition == -1) {
-                // First non-null value
-                minValuePosition = position;
-                maxValuePosition = position;
-                continue;
-            }
-            if (comparison.compare(block, position, block, minValuePosition) < 0) {
-                minValuePosition = position;
-            }
-            else if (comparison.compare(block, position, block, maxValuePosition) > 0) {
-                maxValuePosition = position;
-            }
-        }
-
-        if (minValuePosition == -1) {
-            // all block values are nulls
-            return;
-        }
-        if (minValues[channelIndex] == null) {
-            // First Page with non-null value for this block
-            minValues[channelIndex] = block.getSingleValueBlock(minValuePosition);
-            maxValues[channelIndex] = block.getSingleValueBlock(maxValuePosition);
-            return;
-        }
-        // Compare with min/max values from previous Pages
-        Block currentMin = minValues[channelIndex];
-        Block currentMax = maxValues[channelIndex];
-
-        if (comparison.compare(block, minValuePosition, currentMin, 0) < 0) {
-            minValues[channelIndex] = block.getSingleValueBlock(minValuePosition);
-        }
-        if (comparison.compare(block, maxValuePosition, currentMax, 0) > 0) {
-            maxValues[channelIndex] = block.getSingleValueBlock(maxValuePosition);
-        }
+        userMemoryContext.setBytes(retainedSize);
     }
 
     @Override
@@ -362,64 +252,97 @@ public class DynamicFilterSourceOperator
             return;
         }
         finished = true;
-        ImmutableMap.Builder<DynamicFilterId, Domain> domainsBuilder = new ImmutableMap.Builder<>();
-        if (valueSets == null) {
-            if (minValues == null) {
-                // there were too many rows to collect min/max range
-                // dynamicPredicateConsumer was notified with 'all' in handleTooLargePredicate if there are no orderable types,
-                // else it was notified with 'all' in handleMinMaxCollectionLimitExceeded
-                return;
-            }
-            // valueSets became too large, create TupleDomain from min/max values
-            for (Integer channelIndex : minMaxChannels) {
-                Type type = channels.get(channelIndex).type;
-                if (minValues[channelIndex] == null) {
-                    // all values were null
-                    domainsBuilder.put(channels.get(channelIndex).filterId, Domain.none(type));
-                    continue;
-                }
-                Object min = readNativeValue(type, minValues[channelIndex], 0);
-                Object max = readNativeValue(type, maxValues[channelIndex], 0);
-                Domain domain = Domain.create(
-                        ValueSet.ofRanges(range(type, min, true, max, true)),
-                        false);
-                domainsBuilder.put(channels.get(channelIndex).filterId, domain);
-            }
-            minValues = null;
-            maxValues = null;
-            dynamicPredicateConsumer.accept(TupleDomain.withColumnDomains(domainsBuilder.build()));
+        if (isDomainCollectionComplete) {
+            // dynamicPredicateConsumer was already notified with 'all'
             return;
         }
+
+        ImmutableMap.Builder<DynamicFilterId, Domain> domainsBuilder = ImmutableMap.builder();
         for (int channelIndex = 0; channelIndex < channels.size(); ++channelIndex) {
-            Block block = blockBuilders[channelIndex].build();
-            Type type = channels.get(channelIndex).type;
-            domainsBuilder.put(channels.get(channelIndex).filterId, convertToDomain(type, block));
+            DynamicFilterId filterId = channels.get(channelIndex).filterId();
+            domainsBuilder.put(filterId, joinDomainBuilders[channelIndex].build());
         }
-        valueSets = null;
-        blockBuilders = null;
-        dynamicPredicateConsumer.accept(TupleDomain.withColumnDomains(domainsBuilder.build()));
-    }
-
-    private Domain convertToDomain(Type type, Block block)
-    {
-        ImmutableList.Builder<Object> values = ImmutableList.builder();
-        for (int position = 0; position < block.getPositionCount(); ++position) {
-            Object value = readNativeValue(type, block, position);
-            if (value != null) {
-                // join doesn't match rows with NaN values.
-                if (!isFloatingPointNaN(type, value)) {
-                    values.add(value);
-                }
-            }
-        }
-
-        // Inner and right join doesn't match rows with null key column values.
-        return Domain.create(ValueSet.copyOf(type, values.build()), false);
+        dynamicPredicateConsumer.addPartition(TupleDomain.withColumnDomains(domainsBuilder.buildOrThrow()));
+        userMemoryContext.setBytes(0);
+        Arrays.fill(joinDomainBuilders, null);
     }
 
     @Override
     public boolean isFinished()
     {
         return current == null && finished;
+    }
+
+    @Override
+    public void close()
+            throws Exception
+    {
+        userMemoryContext.setBytes(0);
+    }
+
+    private void finishDomainCollectionIfNecessary()
+    {
+        if (!isDomainCollectionComplete && stream(joinDomainBuilders).noneMatch(JoinDomainBuilder::isCollecting)) {
+            // allow all probe-side values to be read.
+            dynamicPredicateConsumer.addPartition(TupleDomain.all());
+            isDomainCollectionComplete = true;
+            userMemoryContext.setBytes(0);
+        }
+    }
+
+    private static class PassthroughDynamicFilterSourceOperator
+            implements Operator
+    {
+        private final OperatorContext operatorContext;
+        private boolean finished;
+        private Page current;
+
+        private PassthroughDynamicFilterSourceOperator(OperatorContext operatorContext)
+        {
+            this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return current == null && !finished;
+        }
+
+        @Override
+        public void addInput(Page page)
+        {
+            verify(!finished, "DynamicFilterSourceOperator: addInput() may not be called after finish()");
+            current = page;
+        }
+
+        @Override
+        public Page getOutput()
+        {
+            Page result = current;
+            current = null;
+            return result;
+        }
+
+        @Override
+        public void finish()
+        {
+            if (finished) {
+                // NOTE: finish() may be called multiple times (see comment at Driver::processInternal).
+                return;
+            }
+            finished = true;
+        }
+
+        @Override
+        public boolean isFinished()
+        {
+            return current == null && finished;
+        }
     }
 }

@@ -13,22 +13,28 @@
  */
 package io.trino.plugin.iceberg.catalog.file;
 
-import io.trino.plugin.hive.authentication.HiveIdentity;
-import io.trino.plugin.hive.metastore.HiveMetastore;
-import io.trino.plugin.hive.metastore.PrincipalPrivileges;
-import io.trino.plugin.hive.metastore.Table;
-import io.trino.plugin.iceberg.catalog.AbstractMetastoreTableOperations;
+import io.trino.annotation.NotThreadSafe;
+import io.trino.metastore.PrincipalPrivileges;
+import io.trino.metastore.Table;
+import io.trino.plugin.hive.metastore.MetastoreUtil;
+import io.trino.plugin.hive.metastore.cache.CachingHiveMetastore;
+import io.trino.plugin.iceberg.catalog.hms.AbstractMetastoreTableOperations;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.io.FileIO;
 
-import javax.annotation.concurrent.NotThreadSafe;
-
 import java.util.Optional;
+import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkState;
-import static io.trino.plugin.hive.metastore.MetastoreUtil.buildInitialPrivilegeSet;
+import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_CONCURRENT_MODIFICATION_DETECTED;
+import static io.trino.plugin.iceberg.IcebergTableName.tableNameFrom;
+import static org.apache.iceberg.BaseMetastoreTableOperations.METADATA_LOCATION_PROP;
+import static org.apache.iceberg.BaseMetastoreTableOperations.PREVIOUS_METADATA_LOCATION_PROP;
 
 @NotThreadSafe
 public class FileMetastoreTableOperations
@@ -36,7 +42,7 @@ public class FileMetastoreTableOperations
 {
     public FileMetastoreTableOperations(
             FileIO fileIo,
-            HiveMetastore metastore,
+            CachingHiveMetastore metastore,
             ConnectorSession session,
             String database,
             String table,
@@ -49,38 +55,47 @@ public class FileMetastoreTableOperations
     @Override
     protected void commitToExistingTable(TableMetadata base, TableMetadata metadata)
     {
-        String newMetadataLocation = writeNewMetadata(metadata, version + 1);
+        Table currentTable = getTable();
+        commitTableUpdate(currentTable, metadata, (table, newMetadataLocation) -> Table.builder(table)
+                .apply(builder -> updateMetastoreTable(builder, metadata, newMetadataLocation, Optional.of(currentMetadataLocation)))
+                .build());
+    }
 
-        Table table;
+    @Override
+    protected void commitMaterializedViewRefresh(TableMetadata base, TableMetadata metadata)
+    {
+        Table materializedView = getTable(database, tableNameFrom(tableName));
+        commitTableUpdate(materializedView, metadata, (table, newMetadataLocation) -> Table.builder(table)
+                .apply(builder -> builder.setParameter(METADATA_LOCATION_PROP, newMetadataLocation).setParameter(PREVIOUS_METADATA_LOCATION_PROP, currentMetadataLocation))
+                .build());
+    }
+
+    private void commitTableUpdate(Table table, TableMetadata metadata, BiFunction<Table, String, Table> tableUpdateFunction)
+    {
+        checkState(currentMetadataLocation != null, "No current metadata location for existing table");
+        String metadataLocation = table.getParameters().get(METADATA_LOCATION_PROP);
+        if (!currentMetadataLocation.equals(metadataLocation)) {
+            throw new CommitFailedException("Metadata location [%s] is not same as table metadata location [%s] for %s",
+                    currentMetadataLocation, metadataLocation, getSchemaTableName());
+        }
+
+        String newMetadataLocation = writeNewMetadata(metadata, version.orElseThrow() + 1);
+
+        Table updatedTable = tableUpdateFunction.apply(table, newMetadataLocation);
+
+        // todo privileges should not be replaced for an alter
+        PrincipalPrivileges privileges = table.getOwner().map(MetastoreUtil::buildInitialPrivilegeSet).orElse(NO_PRIVILEGES);
+
         try {
-            Table currentTable = getTable();
-
-            checkState(currentMetadataLocation != null, "No current metadata location for existing table");
-            String metadataLocation = currentTable.getParameters().get(METADATA_LOCATION);
-            if (!currentMetadataLocation.equals(metadataLocation)) {
-                throw new CommitFailedException("Metadata location [%s] is not same as table metadata location [%s] for %s",
-                        currentMetadataLocation, metadataLocation, getSchemaTableName());
-            }
-
-            table = Table.builder(currentTable)
-                    .setDataColumns(toHiveColumns(metadata.schema().columns()))
-                    .withStorage(storage -> storage.setLocation(metadata.location()))
-                    .setParameter(METADATA_LOCATION, newMetadataLocation)
-                    .setParameter(PREVIOUS_METADATA_LOCATION, currentMetadataLocation)
-                    .build();
+            metastore.replaceTable(database, table.getTableName(), updatedTable, privileges);
         }
         catch (RuntimeException e) {
-            try {
-                io().deleteFile(newMetadataLocation);
+            if (e instanceof TrinoException trinoException &&
+                    trinoException.getErrorCode() == HIVE_CONCURRENT_MODIFICATION_DETECTED.toErrorCode()) {
+                // CommitFailedException is handled as a special case in the Iceberg library. This commit will automatically retry
+                throw new CommitFailedException(e, "Failed to replace table due to concurrent updates: %s.%s", database, tableName);
             }
-            catch (RuntimeException ex) {
-                e.addSuppressed(ex);
-            }
-            throw e;
+            throw new CommitStateUnknownException(e);
         }
-
-        PrincipalPrivileges privileges = buildInitialPrivilegeSet(table.getOwner());
-        HiveIdentity identity = new HiveIdentity(session);
-        metastore.replaceTable(identity, database, tableName, table, privileges);
     }
 }

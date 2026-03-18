@@ -20,7 +20,6 @@ import io.airlift.units.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
@@ -41,8 +40,7 @@ public class RetryDriver
     private final Duration maxSleepTime;
     private final double scaleFactor;
     private final Duration maxRetryTime;
-    private final List<Class<? extends Exception>> allowedExceptions;
-    private final Optional<Runnable> retryRunnable;
+    private final List<Class<? extends Exception>> stopOnExceptions;
 
     private RetryDriver(
             int maxAttempts,
@@ -50,16 +48,14 @@ public class RetryDriver
             Duration maxSleepTime,
             double scaleFactor,
             Duration maxRetryTime,
-            List<Class<? extends Exception>> allowedExceptions,
-            Optional<Runnable> retryRunnable)
+            List<Class<? extends Exception>> stopOnExceptions)
     {
         this.maxAttempts = maxAttempts;
         this.minSleepTime = minSleepTime;
         this.maxSleepTime = maxSleepTime;
         this.scaleFactor = scaleFactor;
         this.maxRetryTime = maxRetryTime;
-        this.allowedExceptions = allowedExceptions;
-        this.retryRunnable = retryRunnable;
+        this.stopOnExceptions = stopOnExceptions;
     }
 
     private RetryDriver()
@@ -69,8 +65,7 @@ public class RetryDriver
                 DEFAULT_SLEEP_TIME,
                 DEFAULT_SCALE_FACTOR,
                 DEFAULT_MAX_RETRY_TIME,
-                ImmutableList.of(),
-                Optional.empty());
+                ImmutableList.of());
     }
 
     public static RetryDriver retry()
@@ -80,17 +75,12 @@ public class RetryDriver
 
     public final RetryDriver maxAttempts(int maxAttempts)
     {
-        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, allowedExceptions, retryRunnable);
+        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, stopOnExceptions);
     }
 
     public final RetryDriver exponentialBackoff(Duration minSleepTime, Duration maxSleepTime, Duration maxRetryTime, double scaleFactor)
     {
-        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, allowedExceptions, retryRunnable);
-    }
-
-    public final RetryDriver onRetry(Runnable retryRunnable)
-    {
-        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, allowedExceptions, Optional.ofNullable(retryRunnable));
+        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, stopOnExceptions);
     }
 
     @SafeVarargs
@@ -98,11 +88,11 @@ public class RetryDriver
     {
         requireNonNull(classes, "classes is null");
         List<Class<? extends Exception>> exceptions = ImmutableList.<Class<? extends Exception>>builder()
-                .addAll(allowedExceptions)
+                .addAll(stopOnExceptions)
                 .addAll(Arrays.asList(classes))
                 .build();
 
-        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, exceptions, retryRunnable);
+        return new RetryDriver(maxAttempts, minSleepTime, maxSleepTime, scaleFactor, maxRetryTime, exceptions);
     }
 
     public RetryDriver stopOnIllegalExceptions()
@@ -122,15 +112,16 @@ public class RetryDriver
         while (true) {
             attempt++;
 
-            if (attempt > 1) {
-                retryRunnable.ifPresent(Runnable::run);
-            }
-
             try {
                 return callable.call();
             }
             catch (Exception e) {
-                for (Class<? extends Exception> clazz : allowedExceptions) {
+                // Immediately stop retry attempts once an interrupt has been received
+                if (e instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
+                    addSuppressed(e, suppressedExceptions);
+                    throw e;
+                }
+                for (Class<? extends Exception> clazz : stopOnExceptions) {
                     if (clazz.isInstance(e)) {
                         addSuppressed(e, suppressedExceptions);
                         throw e;

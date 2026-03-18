@@ -18,7 +18,6 @@ import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.client.ClientTypeSignature;
 import io.trino.client.Column;
-import io.trino.metadata.Metadata;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.type.ArrayType;
@@ -32,7 +31,7 @@ import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.testing.TestingSession;
 import io.trino.tests.BogusType;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -40,6 +39,7 @@ import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
+import static com.google.common.collect.Lists.newArrayList;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.client.ClientStandardTypes.ARRAY;
 import static io.trino.client.ClientStandardTypes.BIGINT;
@@ -49,24 +49,19 @@ import static io.trino.client.ClientStandardTypes.MAP;
 import static io.trino.client.ClientStandardTypes.ROW;
 import static io.trino.client.ClientStandardTypes.TIMESTAMP;
 import static io.trino.client.ClientStandardTypes.TIMESTAMP_WITH_TIME_ZONE;
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
 import static io.trino.server.protocol.QueryResultRows.queryResultRowsBuilder;
 import static io.trino.spi.type.TypeSignature.mapType;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
-import static org.testng.collections.Lists.newArrayList;
 
 public class TestQueryResultRows
 {
     private static final Function<String, Column> BOOLEAN_COLUMN = name -> new Column(name, BOOLEAN, new ClientTypeSignature(BOOLEAN));
     private static final Function<String, Column> BIGINT_COLUMN = name -> new Column(name, BIGINT, new ClientTypeSignature(BIGINT));
     private static final Function<String, Column> INT_COLUMN = name -> new Column(name, INTEGER, new ClientTypeSignature(INTEGER));
-
-    private static final Metadata METADATA = createTestMetadataManager();
 
     @Test
     public void shouldNotReturnValues()
@@ -194,10 +189,12 @@ public class TestQueryResultRows
                 .addPages(pages)
                 .build();
 
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(5);
         assertThat(rows.getColumns()).isEqualTo(Optional.of(columns));
-        assertTrue(rows.getUpdateCount().isEmpty());
+        assertThat(rows.getUpdateCount().isEmpty()).isTrue();
 
         assertThat(getAllValues(rows))
                 .containsExactly(ImmutableList.of(0, 0));
@@ -252,7 +249,9 @@ public class TestQueryResultRows
                 .addPages(pages)
                 .build();
 
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(3);
 
         assertThat(getAllValues(rows))
@@ -266,7 +265,7 @@ public class TestQueryResultRows
         List<Column> columns = ImmutableList.of(
                 new Column("_col0", TIMESTAMP, new ClientTypeSignature(TIMESTAMP)),
                 new Column("_col1", TIMESTAMP_WITH_TIME_ZONE, new ClientTypeSignature(TIMESTAMP_WITH_TIME_ZONE)));
-        List<Type> types = ImmutableList.of(TimestampType.TIMESTAMP_MILLIS, TimestampWithTimeZoneType.TIMESTAMP_WITH_TIME_ZONE);
+        List<Type> types = ImmutableList.of(TimestampType.TIMESTAMP_MILLIS, TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS);
 
         List<Page> pages = rowPagesBuilder(types)
                 .row(null, null)
@@ -280,7 +279,9 @@ public class TestQueryResultRows
                 .build();
 
         assertThat(exceptionConsumer.getExceptions()).isEmpty();
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(1);
 
         assertThat(getAllValues(rows))
@@ -292,7 +293,7 @@ public class TestQueryResultRows
     public void shouldHandleNullValuesInArray()
     {
         List<Column> columns = ImmutableList.of(new Column("_col0", ARRAY, new ClientTypeSignature(ARRAY)));
-        List<Type> types = ImmutableList.of(new ArrayType(TimestampWithTimeZoneType.TIMESTAMP_WITH_TIME_ZONE));
+        List<Type> types = ImmutableList.of(new ArrayType(TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS));
 
         List<Page> pages = rowPagesBuilder(types)
                 .row(singletonList(null))
@@ -306,7 +307,9 @@ public class TestQueryResultRows
                 .build();
 
         assertThat(exceptionConsumer.getExceptions()).isEmpty();
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(1);
 
         assertThat(getAllValues(rows))
@@ -334,7 +337,9 @@ public class TestQueryResultRows
                 .build();
 
         assertThat(exceptionConsumer.getExceptions()).isEmpty();
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(1);
 
         assertThat(getAllValues(rows))
@@ -366,7 +371,9 @@ public class TestQueryResultRows
                 .build();
 
         assertThat(exceptionConsumer.getExceptions()).isEmpty();
-        assertFalse(rows.isEmpty(), "rows are empty");
+        assertThat(rows.isEmpty())
+                .describedAs("rows are empty")
+                .isFalse();
         assertThat(rows.getTotalRowsCount()).isEqualTo(1);
 
         List<List<Object>> allValues = getAllValues(rows);
@@ -484,6 +491,6 @@ public class TestQueryResultRows
 
     private static Type createMapType(Type keyType, Type valueType)
     {
-        return METADATA.getType(mapType(keyType.getTypeSignature(), valueType.getTypeSignature()));
+        return TESTING_TYPE_MANAGER.getType(mapType(keyType.getTypeSignature(), valueType.getTypeSignature()));
     }
 }

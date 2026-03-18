@@ -20,13 +20,17 @@ import io.trino.spi.HostAddress;
 import io.trino.spi.connector.ConnectorSplit;
 
 import java.util.List;
+import java.util.Map;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static java.util.Objects.requireNonNull;
 
 public class LocalFileSplit
         implements ConnectorSplit
 {
+    private static final int INSTANCE_SIZE = instanceSize(LocalFileSplit.class);
+
     private final HostAddress address;
 
     @JsonCreator
@@ -54,9 +58,16 @@ public class LocalFileSplit
     }
 
     @Override
-    public Object getInfo()
+    public Map<String, String> getSplitInfo()
     {
-        return this;
+        return Map.of("address", address.toString());
+    }
+
+    @Override
+    public long getRetainedSizeInBytes()
+    {
+        return INSTANCE_SIZE
+                + address.getRetainedSizeInBytes();
     }
 
     @Override

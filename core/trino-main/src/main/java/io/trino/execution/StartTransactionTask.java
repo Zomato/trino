@@ -14,10 +14,9 @@
 package io.trino.execution;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.execution.warnings.WarningCollector;
-import io.trino.metadata.Metadata;
-import io.trino.security.AccessControl;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.transaction.IsolationLevel;
@@ -34,10 +33,19 @@ import java.util.Optional;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.spi.StandardErrorCode.SYNTAX_ERROR;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
+import static java.util.Objects.requireNonNull;
 
 public class StartTransactionTask
         implements DataDefinitionTask<StartTransaction>
 {
+    private final TransactionManager transactionManager;
+
+    @Inject
+    public StartTransactionTask(TransactionManager transactionManager)
+    {
+        this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
+    }
+
     @Override
     public String getName()
     {
@@ -47,9 +55,6 @@ public class StartTransactionTask
     @Override
     public ListenableFuture<Void> execute(
             StartTransaction statement,
-            TransactionManager transactionManager,
-            Metadata metadata,
-            AccessControl accessControl,
             QueryStateMachine stateMachine,
             List<Expression> parameters,
             WarningCollector warningCollector)
@@ -112,16 +117,11 @@ public class StartTransactionTask
 
     private static IsolationLevel convertLevel(Isolation.Level level)
     {
-        switch (level) {
-            case SERIALIZABLE:
-                return IsolationLevel.SERIALIZABLE;
-            case REPEATABLE_READ:
-                return IsolationLevel.REPEATABLE_READ;
-            case READ_COMMITTED:
-                return IsolationLevel.READ_COMMITTED;
-            case READ_UNCOMMITTED:
-                return IsolationLevel.READ_UNCOMMITTED;
-        }
-        throw new AssertionError("Unhandled isolation level: " + level);
+        return switch (level) {
+            case SERIALIZABLE -> IsolationLevel.SERIALIZABLE;
+            case REPEATABLE_READ -> IsolationLevel.REPEATABLE_READ;
+            case READ_COMMITTED -> IsolationLevel.READ_COMMITTED;
+            case READ_UNCOMMITTED -> IsolationLevel.READ_UNCOMMITTED;
+        };
     }
 }

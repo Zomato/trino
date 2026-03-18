@@ -14,8 +14,8 @@
 package io.trino.spi.type;
 
 import com.fasterxml.jackson.annotation.JsonValue;
-
-import javax.annotation.concurrent.Immutable;
+import com.google.errorprone.annotations.FormatMethod;
+import com.google.errorprone.annotations.Immutable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -74,7 +74,7 @@ public final class TypeSignature
         for (TypeSignatureParameter parameter : parameters) {
             if (parameter.getKind() != ParameterKind.TYPE) {
                 throw new IllegalStateException(
-                        format("Expected all parameters to be TypeSignatures but [%s] was found", parameter.toString()));
+                        format("Expected all parameters to be TypeSignatures but [%s] was found", parameter));
             }
             result.add(parameter.getTypeSignature());
         }
@@ -134,6 +134,7 @@ public final class TypeSignature
         return typeName.toString();
     }
 
+    @FormatMethod
     private static void checkArgument(boolean argument, String format, Object... args)
     {
         if (!argument) {

@@ -15,28 +15,30 @@ package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.jmh.Benchmarks;
-import io.trino.metadata.FunctionArgumentDefinition;
-import io.trino.metadata.FunctionBinding;
-import io.trino.metadata.FunctionListBuilder;
-import io.trino.metadata.FunctionMetadata;
+import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
-import io.trino.metadata.Signature;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.project.PageProcessor;
 import io.trino.spi.Page;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.FunctionMetadata;
+import io.trino.spi.function.Signature;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeSignature;
 import io.trino.sql.gen.ExpressionCompiler;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.relational.CallExpression;
 import io.trino.sql.relational.LambdaDefinitionExpression;
 import io.trino.sql.relational.RowExpression;
+import io.trino.sql.relational.SpecialForm;
 import io.trino.sql.relational.VariableReferenceExpression;
-import io.trino.sql.tree.QualifiedName;
 import io.trino.type.FunctionType;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -59,21 +61,24 @@ import java.util.concurrent.TimeUnit;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
+import static io.trino.block.BlockAssertions.createRandomBlockForType;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
-import static io.trino.metadata.FunctionKind.SCALAR;
-import static io.trino.metadata.Signature.typeVariable;
 import static io.trino.operator.scalar.BenchmarkArrayFilter.ExactArrayFilterFunction.EXACT_ARRAY_FILTER_FUNCTION;
+import static io.trino.operator.scalar.BenchmarkArrayFilter.ExactArrayFilterObjectFunction.EXACT_ARRAY_FILTER_OBJECT_FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeSignature.arrayType;
 import static io.trino.spi.type.TypeSignature.functionType;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.analyzer.TypeSignatureProvider.fromTypes;
 import static io.trino.sql.relational.Expressions.constant;
 import static io.trino.sql.relational.Expressions.field;
+import static io.trino.sql.relational.SpecialForm.Form.DEREFERENCE;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.Boolean.TRUE;
@@ -91,14 +96,28 @@ public class BenchmarkArrayFilter
     private static final int ARRAY_SIZE = 4;
     private static final int NUM_TYPES = 1;
     private static final List<Type> TYPES = ImmutableList.of(BIGINT);
+    private static final List<Type> ROW_TYPES = ImmutableList.of(RowType.anonymous(ImmutableList.of(BIGINT, DOUBLE)));
 
     static {
         verify(NUM_TYPES == TYPES.size());
+        verify(NUM_TYPES == ROW_TYPES.size());
     }
 
     @Benchmark
     @OperationsPerInvocation(POSITIONS * ARRAY_SIZE * NUM_TYPES)
     public List<Optional<Page>> benchmark(BenchmarkData data)
+    {
+        return ImmutableList.copyOf(
+                data.getPageProcessor().process(
+                        SESSION,
+                        new DriverYieldSignal(),
+                        newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName()),
+                        data.getPage()));
+    }
+
+    @Benchmark
+    @OperationsPerInvocation(POSITIONS * ARRAY_SIZE * NUM_TYPES)
+    public List<Optional<Page>> benchmarkObject(RowBenchmarkData data)
     {
         return ImmutableList.copyOf(
                 data.getPageProcessor().process(
@@ -121,8 +140,7 @@ public class BenchmarkArrayFilter
         @Setup
         public void setup()
         {
-            TestingFunctionResolution functionResolution = new TestingFunctionResolution()
-                    .addFunctions(new FunctionListBuilder().function(EXACT_ARRAY_FILTER_FUNCTION).getFunctions());
+            TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder().function(EXACT_ARRAY_FILTER_FUNCTION).build());
             ExpressionCompiler compiler = functionResolution.getExpressionCompiler();
             ImmutableList.Builder<RowExpression> projectionsBuilder = ImmutableList.builder();
             Block[] blocks = new Block[TYPES.size()];
@@ -130,14 +148,13 @@ public class BenchmarkArrayFilter
                 Type elementType = TYPES.get(i);
                 ArrayType arrayType = new ArrayType(elementType);
                 ResolvedFunction resolvedFunction = functionResolution.resolveFunction(
-                        QualifiedName.of(name),
+                        name,
                         fromTypes(arrayType, new FunctionType(ImmutableList.of(BIGINT), BOOLEAN)));
                 ResolvedFunction lessThan = functionResolution.resolveOperator(LESS_THAN, ImmutableList.of(BIGINT, BIGINT));
                 projectionsBuilder.add(new CallExpression(resolvedFunction, ImmutableList.of(
                         field(0, arrayType),
                         new LambdaDefinitionExpression(
-                                ImmutableList.of(BIGINT),
-                                ImmutableList.of("x"),
+                                ImmutableList.of(new Symbol(BIGINT, "x")),
                                 new CallExpression(lessThan, ImmutableList.of(constant(0L, BIGINT), new VariableReferenceExpression("x", BIGINT)))))));
                 blocks[i] = createChannel(POSITIONS, ARRAY_SIZE, arrayType);
             }
@@ -149,20 +166,80 @@ public class BenchmarkArrayFilter
 
         private static Block createChannel(int positionCount, int arraySize, ArrayType arrayType)
         {
-            BlockBuilder blockBuilder = arrayType.createBlockBuilder(null, positionCount);
+            ArrayBlockBuilder blockBuilder = arrayType.createBlockBuilder(null, positionCount);
             for (int position = 0; position < positionCount; position++) {
-                BlockBuilder entryBuilder = blockBuilder.beginBlockEntry();
-                for (int i = 0; i < arraySize; i++) {
-                    if (arrayType.getElementType().getJavaType() == long.class) {
-                        arrayType.getElementType().writeLong(entryBuilder, ThreadLocalRandom.current().nextLong());
+                blockBuilder.buildEntry(elementBuilder -> {
+                    for (int i = 0; i < arraySize; i++) {
+                        if (arrayType.getElementType().getJavaType() == long.class) {
+                            arrayType.getElementType().writeLong(elementBuilder, ThreadLocalRandom.current().nextLong());
+                        }
+                        else {
+                            throw new UnsupportedOperationException();
+                        }
                     }
-                    else {
-                        throw new UnsupportedOperationException();
-                    }
-                }
-                blockBuilder.closeEntry();
+                });
             }
             return blockBuilder.build();
+        }
+
+        public PageProcessor getPageProcessor()
+        {
+            return pageProcessor;
+        }
+
+        public Page getPage()
+        {
+            return page;
+        }
+    }
+
+    @SuppressWarnings("FieldMayBeFinal")
+    @State(Scope.Thread)
+    public static class RowBenchmarkData
+    {
+        @Param({"filter", "exact_filter"})
+        private String name = "filter";
+
+        private Page page;
+        private PageProcessor pageProcessor;
+
+        @Setup
+        public void setup()
+        {
+            TestingFunctionResolution functionResolution = new TestingFunctionResolution(InternalFunctionBundle.builder().function(EXACT_ARRAY_FILTER_OBJECT_FUNCTION).build());
+            ExpressionCompiler compiler = functionResolution.getExpressionCompiler();
+            ImmutableList.Builder<RowExpression> projectionsBuilder = ImmutableList.builder();
+            Block[] blocks = new Block[ROW_TYPES.size()];
+            for (int i = 0; i < ROW_TYPES.size(); i++) {
+                Type elementType = ROW_TYPES.get(i);
+                ArrayType arrayType = new ArrayType(elementType);
+                ResolvedFunction resolvedFunction = functionResolution.resolveFunction(name, fromTypes(arrayType, new FunctionType(ROW_TYPES, BOOLEAN)));
+                ResolvedFunction lessThan = functionResolution.resolveOperator(LESS_THAN, ImmutableList.of(BIGINT, BIGINT));
+
+                projectionsBuilder.add(new CallExpression(resolvedFunction, ImmutableList.of(
+                        field(0, arrayType),
+                        new LambdaDefinitionExpression(
+                                ImmutableList.of(new Symbol(elementType, "x")),
+                                new CallExpression(
+                                        lessThan,
+                                        ImmutableList.of(
+                                                constant(0L, BIGINT),
+                                                new SpecialForm(
+                                                        DEREFERENCE,
+                                                        BIGINT,
+                                                        ImmutableList.of(new VariableReferenceExpression("x", elementType), constant(0, INTEGER)),
+                                                        ImmutableList.of())))))));
+                blocks[i] = createChannel(POSITIONS, arrayType);
+            }
+
+            ImmutableList<RowExpression> projections = projectionsBuilder.build();
+            pageProcessor = compiler.compilePageProcessor(Optional.empty(), projections).get();
+            page = new Page(blocks);
+        }
+
+        private static Block createChannel(int positionCount, ArrayType arrayType)
+        {
+            return createRandomBlockForType(arrayType, positionCount, 0.2F);
         }
 
         public PageProcessor getPageProcessor()
@@ -182,9 +259,16 @@ public class BenchmarkArrayFilter
         // assure the benchmarks are valid before running
         BenchmarkData data = new BenchmarkData();
         data.setup();
-        new BenchmarkArrayFilter().benchmark(data);
+        BenchmarkArrayFilter benchmarkArrayFilter = new BenchmarkArrayFilter();
+        benchmarkArrayFilter.benchmark(data);
 
-        Benchmarks.benchmark(BenchmarkArrayFilter.class).run();
+        RowBenchmarkData rowData = new RowBenchmarkData();
+        rowData.setup();
+        benchmarkArrayFilter.benchmarkObject(rowData);
+
+        Benchmarks.benchmark(BenchmarkArrayFilter.class)
+                .withOptions(optionsBuilder -> optionsBuilder.jvmArgs("-Xmx4g"))
+                .run();
     }
 
     public static final class ExactArrayFilterFunction
@@ -196,32 +280,24 @@ public class BenchmarkArrayFilter
 
         private ExactArrayFilterFunction()
         {
-            super(new FunctionMetadata(
-                    new Signature(
-                            "exact_filter",
-                            ImmutableList.of(typeVariable("T")),
-                            ImmutableList.of(),
-                            arrayType(new TypeSignature("T")),
-                            ImmutableList.of(
-                                    arrayType(new TypeSignature("T")),
-                                    functionType(new TypeSignature("T"), BOOLEAN.getTypeSignature())),
-                            false),
-                    false,
-                    ImmutableList.of(
-                            new FunctionArgumentDefinition(false),
-                            new FunctionArgumentDefinition(false)),
-                    false,
-                    false,
-                    "return array containing elements that match the given predicate",
-                    SCALAR));
+            super(FunctionMetadata.scalarBuilder("exact_filter")
+                    .signature(Signature.builder()
+                            .typeVariable("T")
+                            .returnType(arrayType(new TypeSignature("T")))
+                            .argumentType(arrayType(new TypeSignature("T")))
+                            .argumentType(functionType(new TypeSignature("T"), BOOLEAN.getTypeSignature()))
+                            .build())
+                    .nondeterministic()
+                    .description("return array containing elements that match the given predicate")
+                    .build());
         }
 
         @Override
-        protected ScalarFunctionImplementation specialize(FunctionBinding functionBinding)
+        protected SpecializedSqlScalarFunction specialize(BoundSignature boundSignature)
         {
-            Type type = functionBinding.getTypeVariable("T");
-            return new ChoicesScalarFunctionImplementation(
-                    functionBinding,
+            Type type = ((ArrayType) boundSignature.getReturnType()).getElementType();
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
                     FAIL_ON_NULL,
                     ImmutableList.of(NEVER_NULL, NEVER_NULL),
                     METHOD_HANDLE.bindTo(type));
@@ -242,7 +318,61 @@ public class BenchmarkArrayFilter
                     throw new RuntimeException(t);
                 }
                 if (TRUE.equals(keep)) {
-                    block.writePositionTo(position, resultBuilder);
+                    type.appendTo(block, position, resultBuilder);
+                }
+            }
+            return resultBuilder.build();
+        }
+    }
+
+    public static final class ExactArrayFilterObjectFunction
+            extends SqlScalarFunction
+    {
+        public static final ExactArrayFilterObjectFunction EXACT_ARRAY_FILTER_OBJECT_FUNCTION = new ExactArrayFilterObjectFunction();
+
+        private static final MethodHandle METHOD_HANDLE = methodHandle(ExactArrayFilterObjectFunction.class, "filterObject", Type.class, Block.class, MethodHandle.class);
+
+        private ExactArrayFilterObjectFunction()
+        {
+            super(FunctionMetadata.scalarBuilder("exact_filter")
+                    .signature(Signature.builder()
+                            .typeVariable("T")
+                            .returnType(arrayType(new TypeSignature("T")))
+                            .argumentType(arrayType(new TypeSignature("T")))
+                            .argumentType(functionType(new TypeSignature("T"), BOOLEAN.getTypeSignature()))
+                            .build())
+                    .nondeterministic()
+                    .description("return array containing elements that match the given predicate")
+                    .build());
+        }
+
+        @Override
+        protected SpecializedSqlScalarFunction specialize(BoundSignature boundSignature)
+        {
+            Type type = ((ArrayType) boundSignature.getReturnType()).getElementType();
+            return new ChoicesSpecializedSqlScalarFunction(
+                    boundSignature,
+                    FAIL_ON_NULL,
+                    ImmutableList.of(NEVER_NULL, NEVER_NULL),
+                    METHOD_HANDLE.bindTo(type));
+        }
+
+        public static Block filterObject(Type type, Block block, MethodHandle function)
+        {
+            int positionCount = block.getPositionCount();
+            BlockBuilder resultBuilder = type.createBlockBuilder(null, positionCount);
+            for (int position = 0; position < positionCount; position++) {
+                Object input = type.getObject(block, position);
+                Boolean keep;
+                try {
+                    keep = (Boolean) function.invokeExact(input);
+                }
+                catch (Throwable t) {
+                    throwIfUnchecked(t);
+                    throw new RuntimeException(t);
+                }
+                if (TRUE.equals(keep)) {
+                    type.appendTo(block, position, resultBuilder);
                 }
             }
             return resultBuilder.build();

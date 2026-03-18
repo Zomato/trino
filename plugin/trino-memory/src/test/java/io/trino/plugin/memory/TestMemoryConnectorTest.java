@@ -24,32 +24,24 @@ import io.trino.spi.QueryId;
 import io.trino.spi.metrics.Count;
 import io.trino.spi.metrics.Metrics;
 import io.trino.testing.BaseConnectorTest;
-import io.trino.testing.DistributedQueryRunner;
-import io.trino.testing.MaterializedResult;
-import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
-import io.trino.testing.ResultWithQueryId;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.TestingConnectorBehavior;
 import io.trino.testing.sql.TestTable;
-import io.trino.testng.services.Flaky;
 import io.trino.tpch.TpchTable;
 import org.intellij.lang.annotations.Language;
-import org.testng.SkipException;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.ENABLE_LARGE_DYNAMIC_FILTERS;
-import static io.trino.plugin.memory.MemoryQueryRunner.createMemoryQueryRunner;
-import static io.trino.sql.analyzer.FeaturesConfig.JoinDistributionType;
-import static io.trino.sql.analyzer.FeaturesConfig.JoinDistributionType.BROADCAST;
-import static io.trino.testing.assertions.Assert.assertEquals;
-import static java.lang.String.format;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType;
+import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.BROADCAST;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.junit.jupiter.api.Assumptions.abort;
 
 public class TestMemoryConnectorTest
         extends BaseConnectorTest
@@ -63,59 +55,61 @@ public class TestMemoryConnectorTest
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        return createMemoryQueryRunner(
-                // Adjust DF limits to test edge cases
-                ImmutableMap.<String, String>builder()
-                        .put("dynamic-filtering.small-broadcast.max-distinct-values-per-driver", "100")
-                        .put("dynamic-filtering.small-broadcast.range-row-limit-per-driver", "100")
-                        .put("dynamic-filtering.large-broadcast.max-distinct-values-per-driver", "100")
-                        .put("dynamic-filtering.large-broadcast.range-row-limit-per-driver", "100000")
+        return MemoryQueryRunner.builder()
+                .addExtraProperties(ImmutableMap.<String, String>builder()
+                        // Adjust DF limits to test edge cases
+                        .put("dynamic-filtering.small.max-distinct-values-per-driver", "100")
+                        .put("dynamic-filtering.small.range-row-limit-per-driver", "100")
+                        .put("dynamic-filtering.large.max-distinct-values-per-driver", "100")
+                        .put("dynamic-filtering.large.range-row-limit-per-driver", "100000")
+                        .put("dynamic-filtering.small-partitioned.max-distinct-values-per-driver", "100")
+                        .put("dynamic-filtering.small-partitioned.range-row-limit-per-driver", "200")
                         .put("dynamic-filtering.large-partitioned.max-distinct-values-per-driver", "100")
                         .put("dynamic-filtering.large-partitioned.range-row-limit-per-driver", "100000")
                         // disable semi join to inner join rewrite to test semi join operators explicitly
                         .put("optimizer.rewrite-filtering-semi-join-to-inner-join", "false")
-                        .build(),
-                ImmutableSet.<TpchTable<?>>builder()
-                        .addAll(REQUIRED_TPCH_TABLES)
-                        .add(TpchTable.PART)
-                        .add(TpchTable.LINE_ITEM)
-                        .build());
+                        // enable CREATE FUNCTION
+                        .put("sql.path", "memory.functions")
+                        .put("sql.default-function-catalog", "memory")
+                        .put("sql.default-function-schema", "functions")
+                        .buildOrThrow())
+                .setInitialTables(
+                        ImmutableSet.<TpchTable<?>>builder()
+                                .addAll(REQUIRED_TPCH_TABLES)
+                                .add(TpchTable.PART)
+                                .add(TpchTable.LINE_ITEM)
+                                .build())
+                .build();
     }
 
     @Override
     protected boolean hasBehavior(TestingConnectorBehavior connectorBehavior)
     {
-        switch (connectorBehavior) {
-            case SUPPORTS_PREDICATE_PUSHDOWN:
-            case SUPPORTS_LIMIT_PUSHDOWN:
-            case SUPPORTS_TOPN_PUSHDOWN:
-            case SUPPORTS_AGGREGATION_PUSHDOWN:
-                return false;
-
-            case SUPPORTS_ADD_COLUMN:
-            case SUPPORTS_DROP_COLUMN:
-            case SUPPORTS_RENAME_COLUMN:
-                return false;
-
-            case SUPPORTS_COMMENT_ON_TABLE:
-            case SUPPORTS_COMMENT_ON_COLUMN:
-                return false;
-
-            case SUPPORTS_RENAME_SCHEMA:
-                return false;
-
-            case SUPPORTS_CREATE_VIEW:
-                return true;
-
-            default:
-                return super.hasBehavior(connectorBehavior);
-        }
+        return switch (connectorBehavior) {
+            case SUPPORTS_TRUNCATE -> true;
+            case SUPPORTS_ADD_FIELD,
+                 SUPPORTS_AGGREGATION_PUSHDOWN,
+                 SUPPORTS_CREATE_MATERIALIZED_VIEW,
+                 SUPPORTS_DELETE,
+                 SUPPORTS_DEREFERENCE_PUSHDOWN,
+                 SUPPORTS_DROP_COLUMN,
+                 SUPPORTS_LIMIT_PUSHDOWN,
+                 SUPPORTS_MERGE,
+                 SUPPORTS_PREDICATE_PUSHDOWN,
+                 SUPPORTS_RENAME_FIELD,
+                 SUPPORTS_RENAME_SCHEMA,
+                 SUPPORTS_SET_COLUMN_TYPE,
+                 SUPPORTS_TOPN_PUSHDOWN,
+                 SUPPORTS_UPDATE -> false;
+            case SUPPORTS_CREATE_FUNCTION -> true;
+            default -> super.hasBehavior(connectorBehavior);
+        };
     }
 
     @Override
     protected TestTable createTableWithDefaultColumns()
     {
-        throw new SkipException("Memory connector does not support column default values");
+        return abort("Memory connector does not support column default values");
     }
 
     @Test
@@ -136,42 +130,55 @@ public class TestMemoryConnectorTest
 
         assertQuery("SELECT * FROM test_select ORDER BY nationkey", "SELECT * FROM nation ORDER BY nationkey");
 
-        assertQueryResult("INSERT INTO test_select SELECT * FROM tpch.tiny.nation", 25L);
+        assertUpdate("INSERT INTO test_select SELECT * FROM tpch.tiny.nation", 25L);
 
-        assertQueryResult("INSERT INTO test_select SELECT * FROM tpch.tiny.nation", 25L);
+        assertUpdate("INSERT INTO test_select SELECT * FROM tpch.tiny.nation", 25L);
 
-        assertQueryResult("SELECT count(*) FROM test_select", 75L);
+        assertThat(computeScalar("SELECT count(*) FROM test_select")).isEqualTo(75L);
     }
 
     @Test
-    // TODO (https://github.com/trinodb/trino/issues/8691) fix the test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/8691", match = "ComparisonFailure: expected:<LongCount\\{total=\\[\\d+]}> but was:<(LongCount\\{total=\\[\\d+]}|null)>")
     public void testCustomMetricsScanFilter()
     {
         Metrics metrics = collectCustomMetrics("SELECT partkey FROM part WHERE partkey % 1000 > 0");
-        assertThat(metrics.getMetrics().get("rows")).isEqualTo(new LongCount(PART_COUNT));
-        assertThat(metrics.getMetrics().get("started")).isEqualTo(metrics.getMetrics().get("finished"));
-        assertThat(((Count) metrics.getMetrics().get("finished")).getTotal()).isGreaterThan(0);
+        assertThat(metrics.getMetrics()).containsEntry("rows", new LongCount(PART_COUNT));
+        assertThat(metrics.getMetrics()).containsEntry("started", metrics.getMetrics().get("finished"));
+        assertThat(((Count<?>) metrics.getMetrics().get("finished")).getTotal()).isGreaterThan(0);
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/8691", match = "ComparisonFailure: expected:<LongCount\\{total=\\[\\d+]}> but was:<(LongCount\\{total=\\[\\d+]}|null)>")
     public void testCustomMetricsScanOnly()
     {
         Metrics metrics = collectCustomMetrics("SELECT partkey FROM part");
-        assertThat(metrics.getMetrics().get("rows")).isEqualTo(new LongCount(PART_COUNT));
-        assertThat(metrics.getMetrics().get("started")).isEqualTo(metrics.getMetrics().get("finished"));
-        assertThat(((Count) metrics.getMetrics().get("finished")).getTotal()).isGreaterThan(0);
+        assertThat(metrics.getMetrics()).containsEntry("rows", new LongCount(PART_COUNT));
+        assertThat(metrics.getMetrics()).containsEntry("started", metrics.getMetrics().get("finished"));
+        assertThat(((Count<?>) metrics.getMetrics().get("finished")).getTotal()).isGreaterThan(0);
+    }
+
+    @Test
+    public void testExplainCustomMetricsScanOnly()
+    {
+        assertExplainAnalyze(
+                "EXPLAIN ANALYZE VERBOSE SELECT partkey FROM part",
+                "'rows' = LongCount\\{total=2000}");
+    }
+
+    @Test
+    public void testExplainCustomMetricsScanFilter()
+    {
+        assertExplainAnalyze(
+                "EXPLAIN ANALYZE VERBOSE SELECT partkey FROM part WHERE partkey % 1000 > 0",
+                "'rows' = LongCount\\{total=2000}");
     }
 
     private Metrics collectCustomMetrics(String sql)
     {
-        DistributedQueryRunner runner = (DistributedQueryRunner) getQueryRunner();
-        ResultWithQueryId<MaterializedResult> result = runner.executeWithQueryId(getSession(), sql);
+        QueryRunner runner = getQueryRunner();
+        MaterializedResultWithPlan result = runner.executeWithPlan(getSession(), sql);
         return runner
                 .getCoordinator()
                 .getQueryManager()
-                .getFullQueryInfo(result.getQueryId())
+                .getFullQueryInfo(result.queryId())
                 .getQueryStats()
                 .getOperatorSummaries()
                 .stream()
@@ -179,73 +186,83 @@ public class TestMemoryConnectorTest
                 .reduce(Metrics.EMPTY, Metrics::mergeWith);
     }
 
-    @Test(timeOut = 30_000)
+    @Test
+    @Timeout(30)
     public void testPhysicalInputPositions()
     {
-        ResultWithQueryId<MaterializedResult> result = getDistributedQueryRunner().executeWithQueryId(
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(
                 getSession(),
                 "SELECT * FROM lineitem JOIN tpch.tiny.supplier ON lineitem.suppkey = supplier.suppkey " +
                         "AND supplier.name = 'Supplier#000000001'");
-        assertEquals(result.getResult().getRowCount(), 615);
+        assertThat(result.result().getRowCount()).isEqualTo(615);
 
-        OperatorStats probeStats = getScanOperatorStats(getDistributedQueryRunner(), result.getQueryId()).stream()
-                .findFirst().orElseThrow();
-        assertEquals(probeStats.getInputPositions(), 615);
-        assertEquals(probeStats.getPhysicalInputPositions(), LINEITEM_COUNT);
+        OperatorStats probeStats = getScanOperatorStats(getDistributedQueryRunner(), result.queryId()).stream()
+                .findFirst().orElseThrow(); // there should be two: one for lineitem and one for supplier
+        assertThat(probeStats.getInputPositions()).isEqualTo(615);
+        assertThat(probeStats.getPhysicalInputPositions()).isEqualTo(LINEITEM_COUNT);
     }
 
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testJoinDynamicFilteringNone(JoinDistributionType joinDistributionType)
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringNone()
     {
-        // Probe-side is not scanned at all, due to dynamic filtering:
-        assertDynamicFiltering(
-                "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0",
-                noJoinReordering(joinDistributionType),
-                0,
-                0, ORDERS_COUNT);
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Probe-side is not scanned at all, due to dynamic filtering:
+            assertDynamicFiltering(
+                    "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.totalprice < 0",
+                    noJoinReordering(joinDistributionType),
+                    0,
+                    0, ORDERS_COUNT);
+        }
     }
 
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testJoinLargeBuildSideDynamicFiltering(JoinDistributionType joinDistributionType)
+    @Test
+    @Timeout(30)
+    public void testJoinLargeBuildSideDynamicFiltering()
     {
-        @Language("SQL") String sql = "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey and orders.custkey BETWEEN 300 AND 700";
-        int expectedRowCount = 15793;
-        // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
-        assertDynamicFiltering(
-                sql,
-                noJoinReordering(joinDistributionType),
-                expectedRowCount,
-                LINEITEM_COUNT, ORDERS_COUNT);
-        // Probe-side is partially scanned because we extract min/max from large build-side for dynamic filtering
-        assertDynamicFiltering(
-                sql,
-                withLargeDynamicFilters(joinDistributionType),
-                expectedRowCount,
-                60139, ORDERS_COUNT);
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            @Language("SQL") String sql = "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey and orders.custkey BETWEEN 300 AND 700";
+            int expectedRowCount = 15793;
+            // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
+            assertDynamicFiltering(
+                    sql,
+                    noJoinReordering(joinDistributionType),
+                    expectedRowCount,
+                    LINEITEM_COUNT, ORDERS_COUNT);
+            // Probe-side is partially scanned because we extract min/max from large build-side for dynamic filtering
+            assertDynamicFiltering(
+                    sql,
+                    withLargeDynamicFilters(joinDistributionType),
+                    expectedRowCount,
+                    60139, ORDERS_COUNT);
+        }
     }
 
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testJoinDynamicFilteringSingleValue(JoinDistributionType joinDistributionType)
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringSingleValue()
     {
-        assertQueryResult("SELECT orderkey FROM orders WHERE comment = 'nstructions sleep furiously among '", 1L);
-        assertQueryResult("SELECT COUNT() FROM lineitem WHERE orderkey = 1", 6L);
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            assertThat(computeScalar("SELECT orderkey FROM orders WHERE comment = 'nstructions sleep furiously among '")).isEqualTo(1L);
+            assertThat(computeScalar("SELECT COUNT() FROM lineitem WHERE orderkey = 1")).isEqualTo(6L);
 
-        assertQueryResult("SELECT partkey FROM part WHERE comment = 'onic deposits'", 1552L);
-        assertQueryResult("SELECT COUNT() FROM lineitem WHERE partkey = 1552", 39L);
+            assertThat(computeScalar("SELECT partkey FROM part WHERE comment = 'onic deposits'")).isEqualTo(1552L);
+            assertThat(computeScalar("SELECT COUNT() FROM lineitem WHERE partkey = 1552")).isEqualTo(39L);
 
-        // Join lineitem with a single row of orders
-        assertDynamicFiltering(
-                "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.comment = 'nstructions sleep furiously among '",
-                noJoinReordering(joinDistributionType),
-                6,
-                6, ORDERS_COUNT);
+            // Join lineitem with a single row of orders
+            assertDynamicFiltering(
+                    "SELECT * FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.comment = 'nstructions sleep furiously among '",
+                    noJoinReordering(joinDistributionType),
+                    6,
+                    6, ORDERS_COUNT);
 
-        // Join lineitem with a single row of part
-        assertDynamicFiltering(
-                "SELECT l.comment FROM  lineitem l, part p WHERE p.partkey = l.partkey AND p.comment = 'onic deposits'",
-                noJoinReordering(joinDistributionType),
-                39,
-                39, PART_COUNT);
+            // Join lineitem with a single row of part
+            assertDynamicFiltering(
+                    "SELECT l.comment FROM  lineitem l, part p WHERE p.partkey = l.partkey AND p.comment = 'onic deposits'",
+                    noJoinReordering(joinDistributionType),
+                    39,
+                    39, PART_COUNT);
+        }
     }
 
     @Test
@@ -260,85 +277,98 @@ public class TestMemoryConnectorTest
                 6, ORDERS_COUNT);
     }
 
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testJoinDynamicFilteringBlockProbeSide(JoinDistributionType joinDistributionType)
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringBlockProbeSide()
     {
-        // Wait for both build sides to finish before starting the scan of 'lineitem' table (should be very selective given the dynamic filters).
-        assertDynamicFiltering(
-                "SELECT l.comment" +
-                        " FROM  lineitem l, part p, orders o" +
-                        " WHERE l.orderkey = o.orderkey AND o.comment = 'nstructions sleep furiously among '" +
-                        " AND p.partkey = l.partkey AND p.comment = 'onic deposits'",
-                noJoinReordering(joinDistributionType),
-                1,
-                1, PART_COUNT, ORDERS_COUNT);
-    }
-
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testSemiJoinDynamicFilteringNone(JoinDistributionType joinDistributionType)
-    {
-        // Probe-side is not scanned at all, due to dynamic filtering:
-        assertDynamicFiltering(
-                "SELECT * FROM lineitem WHERE lineitem.orderkey IN (SELECT orders.orderkey FROM orders WHERE orders.totalprice < 0)",
-                noJoinReordering(joinDistributionType),
-                0,
-                0, ORDERS_COUNT);
-    }
-
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testSemiJoinLargeBuildSideDynamicFiltering(JoinDistributionType joinDistributionType)
-    {
-        // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
-        @Language("SQL") String sql = "SELECT * FROM lineitem WHERE lineitem.orderkey IN " +
-                "(SELECT orders.orderkey FROM orders WHERE orders.custkey BETWEEN 300 AND 700)";
-        int expectedRowCount = 15793;
-        // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
-        assertDynamicFiltering(
-                sql,
-                noJoinReordering(joinDistributionType),
-                expectedRowCount,
-                LINEITEM_COUNT, ORDERS_COUNT);
-        // Probe-side is partially scanned because we extract min/max from large build-side for dynamic filtering
-        assertDynamicFiltering(
-                sql,
-                withLargeDynamicFilters(joinDistributionType),
-                expectedRowCount,
-                60139, ORDERS_COUNT);
-    }
-
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testSemiJoinDynamicFilteringSingleValue(JoinDistributionType joinDistributionType)
-    {
-        // Join lineitem with a single row of orders
-        assertDynamicFiltering(
-                "SELECT * FROM lineitem WHERE lineitem.orderkey IN (SELECT orders.orderkey FROM orders WHERE orders.comment = 'nstructions sleep furiously among ')",
-                noJoinReordering(joinDistributionType),
-                6,
-                6, ORDERS_COUNT);
-
-        // Join lineitem with a single row of part
-        assertDynamicFiltering(
-                "SELECT l.comment FROM lineitem l WHERE l.partkey IN (SELECT p.partkey FROM part p WHERE p.comment = 'onic deposits')",
-                noJoinReordering(joinDistributionType),
-                39,
-                39, PART_COUNT);
-    }
-
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testSemiJoinDynamicFilteringBlockProbeSide(JoinDistributionType joinDistributionType)
-    {
-        // Wait for both build sides to finish before starting the scan of 'lineitem' table (should be very selective given the dynamic filters).
-        assertDynamicFiltering(
-                "SELECT t.comment FROM " +
-                        "(SELECT * FROM lineitem l WHERE l.orderkey IN (SELECT o.orderkey FROM orders o WHERE o.comment = 'nstructions sleep furiously among ')) t " +
-                        "WHERE t.partkey IN (SELECT p.partkey FROM part p WHERE p.comment = 'onic deposits')",
-                noJoinReordering(joinDistributionType),
-                1,
-                1, ORDERS_COUNT, PART_COUNT);
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Wait for both build side to finish before starting the scan of 'lineitem' table (should be very selective given the dynamic filters).
+            assertDynamicFiltering(
+                    "SELECT l.comment" +
+                            " FROM  lineitem l, orders o" +
+                            " WHERE l.orderkey = o.orderkey AND o.comment = 'nstructions sleep furiously among '",
+                    noJoinReordering(joinDistributionType),
+                    6,
+                    6, ORDERS_COUNT);
+        }
     }
 
     @Test
-    @Flaky(issue = "https://github.com/trinodb/trino/issues/5172", match = "Lists differ at element")
+    @Timeout(30)
+    public void testSemiJoinDynamicFilteringNone()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Probe-side is not scanned at all, due to dynamic filtering:
+            assertDynamicFiltering(
+                    "SELECT * FROM lineitem WHERE lineitem.orderkey IN (SELECT orders.orderkey FROM orders WHERE orders.totalprice < 0)",
+                    noJoinReordering(joinDistributionType),
+                    0,
+                    0, ORDERS_COUNT);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSemiJoinLargeBuildSideDynamicFiltering()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
+            @Language("SQL") String sql = "SELECT * FROM lineitem WHERE lineitem.orderkey IN " +
+                    "(SELECT orders.orderkey FROM orders WHERE orders.custkey BETWEEN 300 AND 700)";
+            int expectedRowCount = 15793;
+            // Probe-side is fully scanned because the build-side is too large for dynamic filtering:
+            assertDynamicFiltering(
+                    sql,
+                    noJoinReordering(joinDistributionType),
+                    expectedRowCount,
+                    LINEITEM_COUNT, ORDERS_COUNT);
+            // Probe-side is partially scanned because we extract min/max from large build-side for dynamic filtering
+            assertDynamicFiltering(
+                    sql,
+                    withLargeDynamicFilters(joinDistributionType),
+                    expectedRowCount,
+                    60139, ORDERS_COUNT);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSemiJoinDynamicFilteringSingleValue()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Join lineitem with a single row of orders
+            assertDynamicFiltering(
+                    "SELECT * FROM lineitem WHERE lineitem.orderkey IN (SELECT orders.orderkey FROM orders WHERE orders.comment = 'nstructions sleep furiously among ')",
+                    noJoinReordering(joinDistributionType),
+                    6,
+                    6, ORDERS_COUNT);
+
+            // Join lineitem with a single row of part
+            assertDynamicFiltering(
+                    "SELECT l.comment FROM lineitem l WHERE l.partkey IN (SELECT p.partkey FROM part p WHERE p.comment = 'onic deposits')",
+                    noJoinReordering(joinDistributionType),
+                    39,
+                    39, PART_COUNT);
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSemiJoinDynamicFilteringBlockProbeSide()
+    {
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            // Wait for both build sides to finish before starting the scan of 'lineitem' table (should be very selective given the dynamic filters).
+            assertDynamicFiltering(
+                    "SELECT t.comment FROM " +
+                            "(SELECT * FROM lineitem l WHERE l.orderkey IN (SELECT o.orderkey FROM orders o WHERE o.comment = 'nstructions sleep furiously among ')) t " +
+                            "WHERE t.partkey IN (SELECT p.partkey FROM part p WHERE p.comment = 'onic deposits')",
+                    noJoinReordering(joinDistributionType),
+                    1,
+                    1, ORDERS_COUNT, PART_COUNT);
+        }
+    }
+
+    @Test
     public void testCrossJoinDynamicFiltering()
     {
         assertUpdate("DROP TABLE IF EXISTS probe");
@@ -378,10 +408,10 @@ public class TestMemoryConnectorTest
         assertDynamicFiltering("SELECT * FROM probe JOIN build ON v >= vmin + 1 AND v <= vmax", session, 1, 1, 2);
         assertDynamicFiltering("SELECT * FROM probe JOIN build ON v >= vmin + 1 AND v <= vmax - 1", session, 0, 0, 2);
 
-        // TODO: support complex inequality join clauses: https://github.com/trinodb/trino/issues/5755
-        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin AND v <= vmax - 1", session, 1, 3, 2);
-        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin + 1 AND v <= vmax", session, 1, 3, 2);
-        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin + 1 AND v <= vmax - 1", session, 0, 5, 2);
+        // complex inequality join clauses
+        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin AND v <= vmax - 1", session, 1, 1, 2);
+        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin + 1 AND v <= vmax", session, 1, 1, 2);
+        assertDynamicFiltering("SELECT * FROM probe, build WHERE v >= vmin + 1 AND v <= vmax - 1", session, 0, 0, 2);
 
         assertDynamicFiltering("SELECT * FROM probe WHERE v <= (SELECT max(vmax) FROM build)", session, 3, 3, 2);
 
@@ -415,31 +445,34 @@ public class TestMemoryConnectorTest
                 ORDERS_COUNT, CUSTOMER_COUNT);
     }
 
-    @Test(timeOut = 30_000, dataProvider = "joinDistributionTypes")
-    public void testJoinDynamicFilteringMultiJoin(JoinDistributionType joinDistributionType)
+    @Test
+    @Timeout(30)
+    public void testJoinDynamicFilteringMultiJoin()
     {
-        assertUpdate("DROP TABLE IF EXISTS t0");
-        assertUpdate("DROP TABLE IF EXISTS t1");
-        assertUpdate("DROP TABLE IF EXISTS t2");
-        assertUpdate("CREATE TABLE t0 (k0 integer, v0 real)");
-        assertUpdate("CREATE TABLE t1 (k1 integer, v1 real)");
-        assertUpdate("CREATE TABLE t2 (k2 integer, v2 real)");
-        assertUpdate("INSERT INTO t0 VALUES (1, 1.0)", 1);
-        assertUpdate("INSERT INTO t1 VALUES (1, 2.0)", 1);
-        assertUpdate("INSERT INTO t2 VALUES (1, 3.0)", 1);
+        for (JoinDistributionType joinDistributionType : JoinDistributionType.values()) {
+            assertUpdate("DROP TABLE IF EXISTS t0");
+            assertUpdate("DROP TABLE IF EXISTS t1");
+            assertUpdate("DROP TABLE IF EXISTS t2");
+            assertUpdate("CREATE TABLE t0 (k0 integer, v0 real)");
+            assertUpdate("CREATE TABLE t1 (k1 integer, v1 real)");
+            assertUpdate("CREATE TABLE t2 (k2 integer, v2 real)");
+            assertUpdate("INSERT INTO t0 VALUES (1, 1.0)", 1);
+            assertUpdate("INSERT INTO t1 VALUES (1, 2.0)", 1);
+            assertUpdate("INSERT INTO t2 VALUES (1, 3.0)", 1);
 
-        assertQuery(
-                noJoinReordering(joinDistributionType),
-                "SELECT k0, k1, k2 FROM t0, t1, t2 WHERE (k0 = k1) AND (k0 = k2) AND (v0 + v1 = v2)",
-                "SELECT 1, 1, 1");
+            assertQuery(
+                    noJoinReordering(joinDistributionType),
+                    "SELECT k0, k1, k2 FROM t0, t1, t2 WHERE (k0 = k1) AND (k0 = k2) AND (v0 + v1 = v2)",
+                    "SELECT 1, 1, 1");
+        }
     }
 
     private void assertDynamicFiltering(@Language("SQL") String selectQuery, Session session, int expectedRowCount, int... expectedOperatorRowsRead)
     {
-        ResultWithQueryId<MaterializedResult> result = getDistributedQueryRunner().executeWithQueryId(session, selectQuery);
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, selectQuery);
 
-        assertEquals(result.getResult().getRowCount(), expectedRowCount);
-        assertEquals(getOperatorRowsRead(getDistributedQueryRunner(), result.getQueryId()), Ints.asList(expectedOperatorRowsRead));
+        assertThat(result.result().getRowCount()).isEqualTo(expectedRowCount);
+        assertThat(getOperatorRowsRead(getDistributedQueryRunner(), result.queryId())).isEqualTo(Ints.asList(expectedOperatorRowsRead));
     }
 
     private Session withLargeDynamicFilters(JoinDistributionType joinDistributionType)
@@ -449,7 +482,7 @@ public class TestMemoryConnectorTest
                 .build();
     }
 
-    private static List<Integer> getOperatorRowsRead(DistributedQueryRunner runner, QueryId queryId)
+    private static List<Integer> getOperatorRowsRead(QueryRunner runner, QueryId queryId)
     {
         return getScanOperatorStats(runner, queryId).stream()
                 .map(OperatorStats::getInputPositions)
@@ -457,7 +490,7 @@ public class TestMemoryConnectorTest
                 .collect(toImmutableList());
     }
 
-    private static List<OperatorStats> getScanOperatorStats(DistributedQueryRunner runner, QueryId queryId)
+    private static List<OperatorStats> getScanOperatorStats(QueryRunner runner, QueryId queryId)
     {
         QueryStats stats = runner.getCoordinator().getQueryManager().getFullQueryInfo(queryId).getQueryStats();
         return stats.getOperatorSummaries()
@@ -470,18 +503,18 @@ public class TestMemoryConnectorTest
     public void testCreateTableWithNoData()
     {
         assertUpdate("CREATE TABLE test_empty (a BIGINT)");
-        assertQueryResult("SELECT count(*) FROM test_empty", 0L);
-        assertQueryResult("INSERT INTO test_empty SELECT nationkey FROM tpch.tiny.nation", 25L);
-        assertQueryResult("SELECT count(*) FROM test_empty", 25L);
+        assertThat(computeScalar("SELECT count(*) FROM test_empty")).isEqualTo(0L);
+        assertUpdate("INSERT INTO test_empty SELECT nationkey FROM tpch.tiny.nation", 25L);
+        assertThat(computeScalar("SELECT count(*) FROM test_empty")).isEqualTo(25L);
     }
 
     @Test
     public void testCreateFilteredOutTable()
     {
         assertUpdate("CREATE TABLE filtered_out AS SELECT nationkey FROM tpch.tiny.nation WHERE nationkey < 0", "SELECT count(nationkey) FROM nation WHERE nationkey < 0");
-        assertQueryResult("SELECT count(*) FROM filtered_out", 0L);
-        assertQueryResult("INSERT INTO filtered_out SELECT nationkey FROM tpch.tiny.nation", 25L);
-        assertQueryResult("SELECT count(*) FROM filtered_out", 25L);
+        assertThat(computeScalar("SELECT count(*) FROM filtered_out")).isEqualTo(0L);
+        assertUpdate("INSERT INTO filtered_out SELECT nationkey FROM tpch.tiny.nation", 25L);
+        assertThat(computeScalar("SELECT count(*) FROM filtered_out")).isEqualTo(25L);
     }
 
     @Test
@@ -489,7 +522,7 @@ public class TestMemoryConnectorTest
     {
         assertUpdate("CREATE TABLE test_select_empty AS SELECT * FROM tpch.tiny.nation WHERE nationkey > 1000", "SELECT count(*) FROM nation WHERE nationkey > 1000");
 
-        assertQueryResult("SELECT count(*) FROM test_select_empty", 0L);
+        assertThat(computeScalar("SELECT count(*) FROM test_select_empty")).isEqualTo(0L);
     }
 
     @Test
@@ -510,23 +543,28 @@ public class TestMemoryConnectorTest
         assertUpdate("CREATE SCHEMA schema1");
         assertUpdate("CREATE SCHEMA schema2");
 
-        assertQueryResult("SHOW SCHEMAS", "default", "information_schema", "schema1", "schema2");
+        assertThat(query("SHOW SCHEMAS"))
+                .skippingTypesCheck()
+                .containsAll("VALUES 'default', 'information_schema', 'schema1', 'schema2'");
         assertUpdate("CREATE TABLE schema1.nation AS SELECT * FROM tpch.tiny.nation WHERE nationkey % 2 = 0", "SELECT count(*) FROM nation WHERE MOD(nationkey, 2) = 0");
         assertUpdate("CREATE TABLE schema2.nation AS SELECT * FROM tpch.tiny.nation WHERE nationkey % 2 = 1", "SELECT count(*) FROM nation WHERE MOD(nationkey, 2) = 1");
 
-        assertQueryResult("SELECT count(*) FROM schema1.nation", 13L);
-        assertQueryResult("SELECT count(*) FROM schema2.nation", 12L);
+        assertThat(computeScalar("SELECT count(*) FROM schema1.nation")).isEqualTo(13L);
+        assertThat(computeScalar("SELECT count(*) FROM schema2.nation")).isEqualTo(12L);
+
+        assertUpdate("DROP SCHEMA schema2 CASCADE");
+        assertUpdate("DROP SCHEMA schema1 CASCADE");
     }
 
     @Test
     public void testCreateTableAndViewInNotExistSchema()
     {
         assertQueryFails("CREATE TABLE schema3.test_table3 (x date)", "Schema schema3 not found");
-        assertFalse(getQueryRunner().tableExists(getSession(), "schema3.test_table3"));
+        assertThat(getQueryRunner().tableExists(getSession(), "schema3.test_table3")).isFalse();
         assertQueryFails("CREATE VIEW schema4.test_view4 AS SELECT 123 x", "Schema schema4 not found");
-        assertFalse(getQueryRunner().tableExists(getSession(), "schema4.test_view4"));
+        assertThat(getQueryRunner().tableExists(getSession(), "schema4.test_view4")).isFalse();
         assertQueryFails("CREATE OR REPLACE VIEW schema5.test_view5 AS SELECT 123 x", "Schema schema5 not found");
-        assertFalse(getQueryRunner().tableExists(getSession(), "schema5.test_view5"));
+        assertThat(getQueryRunner().tableExists(getSession(), "schema5.test_view5")).isFalse();
     }
 
     @Test
@@ -537,12 +575,12 @@ public class TestMemoryConnectorTest
         assertUpdate("CREATE VIEW test_view AS SELECT 123 x");
         assertUpdate("CREATE OR REPLACE VIEW test_view AS " + query);
 
-        assertQueryFails("CREATE TABLE test_view (x date)", "View \\[default.test_view] already exists");
-        assertQueryFails("CREATE VIEW test_view AS SELECT 123 x", "View already exists: default.test_view");
+        assertQueryFails("CREATE TABLE test_view (x date)", ".*Table 'memory.default.test_view' already exists");
+        assertQueryFails("CREATE VIEW test_view AS SELECT 123 x", ".*View already exists: 'memory.default.test_view'");
 
         assertQuery("SELECT * FROM test_view", query);
 
-        assertTrue(computeActual("SHOW TABLES").getOnlyColumnAsSet().contains("test_view"));
+        assertThat(computeActual("SHOW TABLES").getOnlyColumnAsSet()).contains("test_view");
 
         assertUpdate("DROP VIEW test_view");
         assertQueryFails("DROP VIEW test_view", "line 1:1: View 'memory.default.test_view' does not exist");
@@ -566,18 +604,28 @@ public class TestMemoryConnectorTest
         assertUpdate("DROP SCHEMA test_different_schema");
     }
 
-    private void assertQueryResult(@Language("SQL") String sql, Object... expected)
+    @Test
+    void testInsertAfterTruncate()
     {
-        MaterializedResult rows = computeActual(sql);
-        assertEquals(rows.getRowCount(), expected.length);
+        try (TestTable table = new TestTable(getQueryRunner()::execute, "test_truncate", "AS SELECT 1 x")) {
+            assertUpdate("TRUNCATE TABLE " + table.getName());
+            assertQueryReturnsEmptyResult("SELECT * FROM " + table.getName());
 
-        for (int i = 0; i < expected.length; i++) {
-            MaterializedRow materializedRow = rows.getMaterializedRows().get(i);
-            int fieldCount = materializedRow.getFieldCount();
-            assertEquals(fieldCount, 1, format("Expected only one column, but got '%d'", fieldCount));
-            Object value = materializedRow.getField(0);
-            assertEquals(value, expected[i]);
-            assertEquals(materializedRow.getFieldCount(), 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+            assertThat(query("SELECT * FROM " + table.getName()))
+                    .matches("VALUES 2");
         }
+    }
+
+    @Override
+    protected String errorMessageForInsertIntoNotNullColumn(String columnName)
+    {
+        return "NULL value not allowed for NOT NULL column: " + columnName;
+    }
+
+    @Override
+    protected void verifyAddNotNullColumnToNonEmptyTableFailurePermissible(Throwable e)
+    {
+        assertThat(e).hasMessageMatching("Unable to add NOT NULL column '.*' for non-empty table: .*");
     }
 }

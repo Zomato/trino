@@ -15,77 +15,176 @@ package io.trino.plugin.bigquery;
 
 import com.google.api.gax.rpc.FixedHeaderProvider;
 import com.google.api.gax.rpc.HeaderProvider;
-import com.google.auth.Credentials;
-import com.google.auth.oauth2.ServiceAccountCredentials;
-import com.google.cloud.bigquery.BigQueryOptions;
+import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.inject.Binder;
-import com.google.inject.Module;
 import com.google.inject.Provides;
 import com.google.inject.Scopes;
 import com.google.inject.Singleton;
+import com.google.inject.multibindings.Multibinder;
+import com.google.inject.multibindings.OptionalBinder;
+import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.trino.plugin.base.logging.FormatInterpolator;
+import io.trino.plugin.base.logging.SessionInterpolatedValues;
+import io.trino.plugin.base.session.SessionPropertiesProvider;
+import io.trino.plugin.bigquery.procedure.ExecuteProcedure;
+import io.trino.plugin.bigquery.ptf.Query;
 import io.trino.spi.NodeManager;
+import io.trino.spi.function.table.ConnectorTableFunction;
+import io.trino.spi.procedure.Procedure;
 
-import java.util.Optional;
+import java.lang.management.ManagementFactory;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
+import static com.google.inject.multibindings.Multibinder.newSetBinder;
+import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.configuration.ConditionalModule.conditionalModule;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static io.trino.plugin.base.ClosingBinder.closingBinder;
+import static io.trino.plugin.bigquery.BigQueryConfig.ARROW_SERIALIZATION_ENABLED;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.stream.Collectors.toSet;
 
 public class BigQueryConnectorModule
-        implements Module
+        extends AbstractConfigurationAwareModule
 {
-    @Provides
-    @Singleton
-    public static HeaderProvider createHeaderProvider(NodeManager nodeManager)
-    {
-        return FixedHeaderProvider.create("user-agent", "Trino/" + nodeManager.getCurrentNode().getVersion());
-    }
-
     @Override
-    public void configure(Binder binder)
+    public void setup(Binder binder)
     {
-        // BigQuery related
-        binder.bind(BigQueryStorageClientFactory.class).in(Scopes.SINGLETON);
-
-        // Connector implementation
-        binder.bind(BigQueryConnector.class).in(Scopes.SINGLETON);
-
-        binder.bind(BigQueryMetadata.class).in(Scopes.SINGLETON);
-        binder.bind(BigQuerySplitManager.class).in(Scopes.SINGLETON);
-        binder.bind(BigQueryPageSourceProvider.class).in(Scopes.SINGLETON);
-        configBinder(binder).bindConfig(BigQueryConfig.class);
+        install(new ClientModule());
+        install(new StaticCredentialsModule());
     }
 
-    @Provides
-    @Singleton
-    public BigQueryCredentialsSupplier provideBigQueryCredentialsSupplier(BigQueryConfig config)
+    public static class ClientModule
+            extends AbstractConfigurationAwareModule
     {
-        return new BigQueryCredentialsSupplier(config.getCredentialsKey(), config.getCredentialsFile());
+        @Override
+        protected void setup(Binder binder)
+        {
+            // BigQuery related
+            binder.bind(BigQueryReadClientFactory.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryWriteClientFactory.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryClientFactory.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryTypeManager.class).in(Scopes.SINGLETON);
+
+            // Connector implementation
+            binder.bind(BigQueryConnector.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryMetadataFactory.class).to(DefaultBigQueryMetadataFactory.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryTransactionManager.class).in(Scopes.SINGLETON);
+            binder.bind(BigQuerySplitManager.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryPageSourceProvider.class).in(Scopes.SINGLETON);
+            binder.bind(BigQueryPageSinkProvider.class).in(Scopes.SINGLETON);
+            binder.bind(ViewMaterializationCache.class).in(Scopes.SINGLETON);
+            configBinder(binder).bindConfig(BigQueryConfig.class);
+            configBinder(binder).bindConfig(BigQueryRpcConfig.class);
+            install(conditionalModule(
+                    BigQueryConfig.class,
+                    BigQueryConfig::isArrowSerializationEnabled,
+                    ClientModule::verifyPackageAccessAllowed));
+            newSetBinder(binder, ConnectorTableFunction.class).addBinding().toProvider(Query.class).in(Scopes.SINGLETON);
+            newSetBinder(binder, Procedure.class).addBinding().toProvider(ExecuteProcedure.class).in(Scopes.SINGLETON);
+            newSetBinder(binder, SessionPropertiesProvider.class).addBinding().to(BigQuerySessionProperties.class).in(Scopes.SINGLETON);
+
+            Multibinder<BigQueryOptionsConfigurer> optionsConfigurers = newSetBinder(binder, BigQueryOptionsConfigurer.class);
+            optionsConfigurers.addBinding().to(CredentialsOptionsConfigurer.class).in(Scopes.SINGLETON);
+            optionsConfigurers.addBinding().to(HeaderOptionsConfigurer.class).in(Scopes.SINGLETON);
+            optionsConfigurers.addBinding().to(RetryOptionsConfigurer.class).in(Scopes.SINGLETON);
+            optionsConfigurers.addBinding().to(GrpcChannelOptionsConfigurer.class).in(Scopes.SINGLETON);
+            optionsConfigurers.addBinding().to(TracingOptionsConfigurer.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, ProxyTransportFactory.class);
+
+            install(conditionalModule(
+                    BigQueryConfig.class,
+                    BigQueryConfig::isProxyEnabled,
+                    proxyBinder -> {
+                        configBinder(proxyBinder).bindConfig(BigQueryProxyConfig.class);
+                        newSetBinder(proxyBinder, BigQueryOptionsConfigurer.class).addBinding().to(ProxyOptionsConfigurer.class).in(Scopes.SINGLETON);
+                        newOptionalBinder(binder, ProxyTransportFactory.class).setDefault().to(ProxyTransportFactory.DefaultProxyTransportFactory.class).in(Scopes.SINGLETON);
+                    }));
+
+            closingBinder(binder).registerExecutor(ListeningExecutorService.class);
+        }
+
+        @Provides
+        @Singleton
+        public static HeaderProvider createHeaderProvider(NodeManager nodeManager)
+        {
+            return FixedHeaderProvider.create("user-agent", "Trino/" + nodeManager.getCurrentNode().getVersion());
+        }
+
+        @Provides
+        @Singleton
+        public static BigQueryLabelFactory labelFactory(BigQueryConfig config)
+        {
+            return new BigQueryLabelFactory(config.getQueryLabelName(), new FormatInterpolator<>(config.getQueryLabelFormat(), SessionInterpolatedValues.values()));
+        }
+
+        @Provides
+        @Singleton
+        public ListeningExecutorService provideListeningExecutor(BigQueryConfig config)
+        {
+            return listeningDecorator(newFixedThreadPool(config.getMetadataParallelism(), daemonThreadsNamed("big-query-%s"))); // limit parallelism
+        }
+
+        /**
+         * Apache Arrow requires reflective access to certain Java internals prohibited since Java 17.
+         * Adds an error to the {@code binder} if required --add-opens is not passed to the JVM.
+         */
+        private static void verifyPackageAccessAllowed(Binder binder)
+        {
+            // Match an --add-opens argument that opens a package to unnamed modules.
+            // The first group is the opened package.
+            Pattern argPattern = Pattern.compile(
+                    "^--add-opens=(.*)=([A-Za-z0-9_.]+,)*ALL-UNNAMED(,[A-Za-z0-9_.]+)*$");
+            // We don't need to check for values in separate arguments because
+            // they are joined with "=" before we get them.
+
+            Set<String> openedModules = ManagementFactory.getRuntimeMXBean()
+                    .getInputArguments()
+                    .stream()
+                    .map(argPattern::matcher)
+                    .filter(Matcher::matches)
+                    .map(matcher -> matcher.group(1))
+                    .collect(toSet());
+
+            if (!openedModules.contains("java.base/java.nio")) {
+                binder.addError(
+                        "BigQuery connector requires additional JVM arguments to run when '" + ARROW_SERIALIZATION_ENABLED + "' is enabled. " +
+                                "Please add '--add-opens=java.base/java.nio=ALL-UNNAMED' to the JVM configuration.");
+            }
+        }
     }
 
-    @Provides
-    @Singleton
-    public BigQueryClient provideBigQueryClient(BigQueryConfig config, HeaderProvider headerProvider, BigQueryCredentialsSupplier bigQueryCredentialsSupplier)
+    public static class StaticCredentialsModule
+            extends AbstractConfigurationAwareModule
     {
-        String billingProjectId = calculateBillingProjectId(config.getParentProjectId(), bigQueryCredentialsSupplier.getCredentials());
-        BigQueryOptions.Builder options = BigQueryOptions.newBuilder()
-                .setHeaderProvider(headerProvider)
-                .setProjectId(billingProjectId);
-        // set credentials of provided
-        bigQueryCredentialsSupplier.getCredentials().ifPresent(options::setCredentials);
-        return new BigQueryClient(options.build().getService(), config);
-    }
+        @Override
+        protected void setup(Binder binder)
+        {
+            configBinder(binder).bindConfig(StaticCredentialsConfig.class);
+            // SingletonIdentityCacheMapping is safe to use with StaticBigQueryCredentialsSupplier
+            // as credentials do not depend on actual connector session.
+            newOptionalBinder(binder, IdentityCacheMapping.class)
+                    .setDefault()
+                    .to(IdentityCacheMapping.SingletonIdentityCacheMapping.class)
+                    .in(Scopes.SINGLETON);
 
-    // Note that at this point the config has been validated, which means that option 2 or option 3 will always be valid
-    public static String calculateBillingProjectId(Optional<String> configParentProjectId, Optional<Credentials> credentials)
-    {
-        // 1. Get from configuration
-        return configParentProjectId
-                // 2. Get from the provided credentials, but only ServiceAccountCredentials contains the project id.
-                // All other credentials types (User, AppEngine, GCE, CloudShell, etc.) take it from the environment
-                .orElseGet(() -> credentials
-                        .filter(ServiceAccountCredentials.class::isInstance)
-                        .map(ServiceAccountCredentials.class::cast)
-                        .map(ServiceAccountCredentials::getProjectId)
-                        // 3. No configuration was provided, so get the default from the environment
-                        .orElseGet(BigQueryOptions::getDefaultProjectId));
+            OptionalBinder<BigQueryCredentialsSupplier> credentialsSupplierBinder = newOptionalBinder(binder, BigQueryCredentialsSupplier.class);
+            credentialsSupplierBinder
+                    .setDefault()
+                    .to(DefaultBigQueryCredentialsProvider.class)
+                    .in(Scopes.SINGLETON);
+
+            StaticCredentialsConfig staticCredentialsConfig = buildConfigObject(StaticCredentialsConfig.class);
+            if (staticCredentialsConfig.getCredentialsFile().isPresent() || staticCredentialsConfig.getCredentialsKey().isPresent()) {
+                credentialsSupplierBinder
+                        .setBinding()
+                        .to(StaticBigQueryCredentialsSupplier.class)
+                        .in(Scopes.SINGLETON);
+            }
+        }
     }
 }

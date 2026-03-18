@@ -50,6 +50,17 @@ public class TpchRecordSet<E extends TpchEntity>
 
     public static <E extends TpchEntity> TpchRecordSet<E> createTpchRecordSet(
             TpchTable<E> table,
+            DecimalTypeMapping decimalTypeMapping,
+            double scaleFactor,
+            int part,
+            int partCount,
+            TupleDomain<ColumnHandle> predicate)
+    {
+        return createTpchRecordSet(table, table.getColumns(), decimalTypeMapping, scaleFactor, part, partCount, predicate);
+    }
+
+    public static <E extends TpchEntity> TpchRecordSet<E> createTpchRecordSet(
+            TpchTable<E> table,
             List<TpchColumn<E>> columns,
             DecimalTypeMapping decimalTypeMapping,
             double scaleFactor,
@@ -227,8 +238,8 @@ public class TpchRecordSet<E extends TpchEntity>
                             column -> column,
                             column -> {
                                 TpchColumnHandle tpchColumnHandle = (TpchColumnHandle) column;
-                                Type type = tpchColumnHandle.getType();
-                                TpchColumn<E> tpchColumn = table.getColumn(tpchColumnHandle.getColumnName());
+                                Type type = tpchColumnHandle.type();
+                                TpchColumn<E> tpchColumn = table.getColumn(tpchColumnHandle.columnName());
                                 return NullableValue.of(type, getTrinoObject(tpchColumn, type));
                             }));
 
@@ -242,15 +253,13 @@ public class TpchRecordSet<E extends TpchEntity>
             if (type.getJavaType() == long.class) {
                 return getLong(column);
             }
-            else if (type.getJavaType() == double.class) {
+            if (type.getJavaType() == double.class) {
                 return getDouble(column);
             }
-            else if (type.getJavaType() == Slice.class) {
+            if (type.getJavaType() == Slice.class) {
                 return getSlice(column);
             }
-            else {
-                throw new TrinoException(NOT_SUPPORTED, format("Unsupported column type %s", type.getDisplayName()));
-            }
+            throw new TrinoException(NOT_SUPPORTED, format("Unsupported column type %s", type.getDisplayName()));
         }
 
         private TpchColumn<E> getTpchColumn(int field)

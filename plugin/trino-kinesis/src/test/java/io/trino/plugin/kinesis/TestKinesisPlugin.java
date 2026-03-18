@@ -20,12 +20,12 @@ import io.trino.spi.connector.ConnectorFactory;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.testing.TestingConnectorContext;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.transaction.IsolationLevel.READ_COMMITTED;
-import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertTrue;
+import static io.trino.testing.TestingConnectorSession.SESSION;
+import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Test that the plug in API is satisfied and all of the required objects can be created.
@@ -43,24 +43,23 @@ public class TestKinesisPlugin
 
         String accessKey = "kinesis.accessKey";
         String secretKey = "kinesis.secretKey";
-        // Important: this has to be created before we setup the injector in the factory:
-        assertNotNull(factory.getHandleResolver());
 
         Connector c = factory.create("kinesis.test-connector", ImmutableMap.<String, String>builder()
                 .put("kinesis.hide-internal-columns", "false")
                 .put("kinesis.access-key", TestUtils.noneToBlank(accessKey))
                 .put("kinesis.secret-key", TestUtils.noneToBlank(secretKey))
-                .build(), new TestingConnectorContext());
-        assertNotNull(c);
+                .put("bootstrap.quiet", "true")
+                .buildOrThrow(), new TestingConnectorContext());
+        assertThat(c).isNotNull();
 
         // Verify that the key objects have been created on the connector
-        assertNotNull(c.getRecordSetProvider());
-        assertNotNull(c.getSplitManager());
-        ConnectorMetadata md = c.getMetadata(KinesisTransactionHandle.INSTANCE);
-        assertNotNull(md);
+        assertThat(c.getRecordSetProvider()).isNotNull();
+        assertThat(c.getSplitManager()).isNotNull();
+        ConnectorMetadata md = c.getMetadata(SESSION, KinesisTransactionHandle.INSTANCE);
+        assertThat(md).isNotNull();
 
-        ConnectorTransactionHandle handle = c.beginTransaction(READ_COMMITTED, true);
-        assertTrue(handle instanceof KinesisTransactionHandle);
+        ConnectorTransactionHandle handle = c.beginTransaction(READ_COMMITTED, true, true);
+        assertThat(handle instanceof KinesisTransactionHandle).isTrue();
 
         c.shutdown();
     }

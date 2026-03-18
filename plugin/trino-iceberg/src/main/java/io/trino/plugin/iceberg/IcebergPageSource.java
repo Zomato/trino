@@ -13,62 +13,79 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableMap;
+import io.trino.plugin.hive.ReaderProjectionsAdapter;
+import io.trino.plugin.iceberg.delete.RowPredicate;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.connector.ConnectorPageSource;
-import io.trino.spi.predicate.Utils;
-import io.trino.spi.type.TimeZoneKey;
-import io.trino.spi.type.Type;
+import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
-import static io.trino.plugin.iceberg.IcebergUtil.deserializePartitionValue;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class IcebergPageSource
         implements ConnectorPageSource
 {
-    private final Block[] prefilledBlocks;
-    private final int[] delegateIndexes;
+    private final int[] expectedColumnIndexes;
     private final ConnectorPageSource delegate;
+    private final Optional<ReaderProjectionsAdapter> projectionsAdapter;
+    private final Supplier<Optional<RowPredicate>> deletePredicate;
+    // An array with one element per field in the $row_id column. The value in the array points to the
+    // channel where the data can be read from.
+    private int[] rowIdChildColumnIndexes = new int[0];
+    // The $row_id's index in 'expectedColumns', or -1 if there isn't one
+    private int rowIdColumnIndex = -1;
+    // Maps the Iceberg field ids of unmodified columns to their indexes in updateRowIdChildColumnIndexes
 
     public IcebergPageSource(
-            List<IcebergColumnHandle> columns,
-            Map<Integer, String> partitionKeys,
+            List<IcebergColumnHandle> expectedColumns,
+            List<IcebergColumnHandle> requiredColumns,
             ConnectorPageSource delegate,
-            TimeZoneKey timeZoneKey)
+            Optional<ReaderProjectionsAdapter> projectionsAdapter,
+            Supplier<Optional<RowPredicate>> deletePredicate)
     {
-        int size = requireNonNull(columns, "columns is null").size();
-        requireNonNull(partitionKeys, "partitionKeys is null");
-        this.delegate = requireNonNull(delegate, "delegate is null");
+        // expectedColumns should contain columns which should be in the final Page
+        // requiredColumns should include all expectedColumns as well as any columns needed by the DeleteFilter
+        requireNonNull(expectedColumns, "expectedColumns is null");
+        requireNonNull(requiredColumns, "requiredColumns is null");
+        this.expectedColumnIndexes = new int[expectedColumns.size()];
+        for (int i = 0; i < expectedColumns.size(); i++) {
+            IcebergColumnHandle expectedColumn = expectedColumns.get(i);
+            checkArgument(expectedColumn.equals(requiredColumns.get(i)), "Expected columns must be a prefix of required columns");
+            expectedColumnIndexes[i] = i;
 
-        this.prefilledBlocks = new Block[size];
-        this.delegateIndexes = new int[size];
+            if (expectedColumn.isUpdateRowIdColumn() || expectedColumn.isMergeRowIdColumn()) {
+                this.rowIdColumnIndex = i;
 
-        int outputIndex = 0;
-        int delegateIndex = 0;
-        for (IcebergColumnHandle column : columns) {
-            if (partitionKeys.containsKey(column.getId())) {
-                String partitionValue = partitionKeys.get(column.getId());
-                Type type = column.getType();
-                Object prefilledValue = deserializePartitionValue(type, partitionValue, column.getName(), timeZoneKey);
-                prefilledBlocks[outputIndex] = Utils.nativeValueToBlock(type, prefilledValue);
-                delegateIndexes[outputIndex] = -1;
+                Map<Integer, Integer> fieldIdToColumnIndex = mapFieldIdsToIndex(requiredColumns);
+                List<ColumnIdentity> rowIdFields = expectedColumn.getColumnIdentity().getChildren();
+                this.rowIdChildColumnIndexes = new int[rowIdFields.size()];
+                for (int columnIndex = 0; columnIndex < rowIdFields.size(); columnIndex++) {
+                    int fieldId = rowIdFields.get(columnIndex).getId();
+                    rowIdChildColumnIndexes[columnIndex] = requireNonNull(fieldIdToColumnIndex.get(fieldId), () -> format("Column %s not found in requiredColumns", fieldId));
+                }
             }
-            else {
-                delegateIndexes[outputIndex] = delegateIndex;
-                delegateIndex++;
-            }
-            outputIndex++;
         }
+
+        this.delegate = requireNonNull(delegate, "delegate is null");
+        this.projectionsAdapter = requireNonNull(projectionsAdapter, "projectionsAdapter is null");
+        this.deletePredicate = requireNonNull(deletePredicate, "deletePredicate is null");
     }
 
     @Override
@@ -96,6 +113,12 @@ public class IcebergPageSource
     }
 
     @Override
+    public CompletableFuture<?> isBlocked()
+    {
+        return delegate.isBlocked();
+    }
+
+    @Override
     public Page getNextPage()
     {
         try {
@@ -103,23 +126,57 @@ public class IcebergPageSource
             if (dataPage == null) {
                 return null;
             }
-            int batchSize = dataPage.getPositionCount();
-            Block[] blocks = new Block[prefilledBlocks.length];
-            for (int i = 0; i < prefilledBlocks.length; i++) {
-                if (prefilledBlocks[i] != null) {
-                    blocks[i] = new RunLengthEncodedBlock(prefilledBlocks[i], batchSize);
-                }
-                else {
-                    blocks[i] = dataPage.getBlock(delegateIndexes[i]);
-                }
+
+            Optional<RowPredicate> deleteFilterPredicate = deletePredicate.get();
+            if (deleteFilterPredicate.isPresent()) {
+                dataPage = deleteFilterPredicate.get().filterPage(dataPage);
             }
-            return new Page(batchSize, blocks);
+
+            if (projectionsAdapter.isPresent()) {
+                dataPage = projectionsAdapter.get().adaptPage(dataPage);
+            }
+
+            dataPage = withRowIdBlock(dataPage);
+            dataPage = dataPage.getColumns(expectedColumnIndexes);
+
+            return dataPage;
         }
         catch (RuntimeException e) {
             closeWithSuppression(e);
             throwIfInstanceOf(e, TrinoException.class);
             throw new TrinoException(ICEBERG_BAD_DATA, e);
         }
+    }
+
+    /**
+     * The $row_id column used for updates is a composite column of at least one other column in the Page.
+     * The indexes of the columns needed for the $row_id are in the updateRowIdChildColumnIndexes array.
+     *
+     * @param page The raw Page from the Parquet/ORC reader.
+     * @return A Page where the $row_id channel has been populated.
+     */
+    private Page withRowIdBlock(Page page)
+    {
+        if (rowIdColumnIndex == -1) {
+            return page;
+        }
+
+        Block[] rowIdFields = new Block[rowIdChildColumnIndexes.length];
+        for (int childIndex = 0; childIndex < rowIdChildColumnIndexes.length; childIndex++) {
+            rowIdFields[childIndex] = page.getBlock(rowIdChildColumnIndexes[childIndex]);
+        }
+
+        Block[] fullPage = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < page.getChannelCount(); channel++) {
+            if (channel == rowIdColumnIndex) {
+                fullPage[channel] = RowBlock.fromFieldBlocks(page.getPositionCount(), rowIdFields);
+                continue;
+            }
+
+            fullPage[channel] = page.getBlock(channel);
+        }
+
+        return new Page(page.getPositionCount(), fullPage);
     }
 
     @Override
@@ -140,22 +197,28 @@ public class IcebergPageSource
     }
 
     @Override
-    public long getSystemMemoryUsage()
+    public long getMemoryUsage()
     {
-        return delegate.getSystemMemoryUsage();
+        return delegate.getMemoryUsage();
+    }
+
+    @Override
+    public Metrics getMetrics()
+    {
+        return delegate.getMetrics();
     }
 
     protected void closeWithSuppression(Throwable throwable)
     {
-        requireNonNull(throwable, "throwable is null");
-        try {
-            close();
+        closeAllSuppress(throwable, this);
+    }
+
+    private static Map<Integer, Integer> mapFieldIdsToIndex(List<IcebergColumnHandle> columns)
+    {
+        ImmutableMap.Builder<Integer, Integer> fieldIdsToIndex = ImmutableMap.builder();
+        for (int i = 0; i < columns.size(); i++) {
+            fieldIdsToIndex.put(columns.get(i).getId(), i);
         }
-        catch (RuntimeException e) {
-            // Self-suppression not permitted
-            if (throwable != e) {
-                throwable.addSuppressed(e);
-            }
-        }
+        return fieldIdsToIndex.buildOrThrow();
     }
 }

@@ -13,78 +13,86 @@
  */
 package io.trino.plugin.hive.metastore.cache;
 
-import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.Cache;
 import com.google.common.cache.CacheLoader;
+import com.google.common.cache.CacheLoader.InvalidCacheLoadException;
 import com.google.common.cache.LoadingCache;
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
-import com.google.common.collect.SetMultimap;
+import com.google.common.collect.Sets.SetView;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.UncheckedExecutionException;
-import io.airlift.jmx.CacheStatsMBean;
+import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.units.Duration;
-import io.trino.plugin.hive.HivePartition;
-import io.trino.plugin.hive.HiveType;
-import io.trino.plugin.hive.PartitionNotFoundException;
-import io.trino.plugin.hive.PartitionStatistics;
-import io.trino.plugin.hive.acid.AcidOperation;
-import io.trino.plugin.hive.acid.AcidTransaction;
-import io.trino.plugin.hive.authentication.HiveIdentity;
-import io.trino.plugin.hive.metastore.Database;
-import io.trino.plugin.hive.metastore.HiveMetastore;
+import io.trino.cache.CacheStatsMBean;
+import io.trino.cache.EvictableCacheBuilder;
+import io.trino.metastore.AcidOperation;
+import io.trino.metastore.AcidTransactionOwner;
+import io.trino.metastore.Database;
+import io.trino.metastore.HiveColumnStatistics;
+import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.HivePartition;
+import io.trino.metastore.HivePrincipal;
+import io.trino.metastore.HivePrivilegeInfo;
+import io.trino.metastore.HivePrivilegeInfo.HivePrivilege;
+import io.trino.metastore.HiveType;
+import io.trino.metastore.Partition;
+import io.trino.metastore.PartitionStatistics;
+import io.trino.metastore.PartitionWithStatistics;
+import io.trino.metastore.PrincipalPrivileges;
+import io.trino.metastore.StatisticsUpdateMode;
+import io.trino.metastore.Table;
+import io.trino.metastore.TableInfo;
 import io.trino.plugin.hive.metastore.HivePartitionName;
-import io.trino.plugin.hive.metastore.HivePrincipal;
-import io.trino.plugin.hive.metastore.HivePrivilegeInfo;
 import io.trino.plugin.hive.metastore.HiveTableName;
-import io.trino.plugin.hive.metastore.Partition;
 import io.trino.plugin.hive.metastore.PartitionFilter;
-import io.trino.plugin.hive.metastore.PartitionWithStatistics;
-import io.trino.plugin.hive.metastore.PrincipalPrivileges;
-import io.trino.plugin.hive.metastore.Table;
-import io.trino.plugin.hive.metastore.TablesWithParameterCacheKey;
-import io.trino.plugin.hive.metastore.UserTableKey;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.function.LanguageFunction;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.RoleGrant;
-import io.trino.spi.statistics.ColumnStatisticType;
-import io.trino.spi.type.Type;
-import org.apache.hadoop.hive.metastore.api.DataOperationType;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
-import javax.annotation.concurrent.ThreadSafe;
-
+import java.util.AbstractMap;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
 import java.util.function.Function;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 
-import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
-import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.cache.CacheLoader.asyncReloading;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.collect.ImmutableSetMultimap.toImmutableSetMultimap;
-import static com.google.common.collect.Maps.immutableEntry;
-import static com.google.common.collect.Streams.stream;
-import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
-import static io.trino.plugin.hive.HivePartitionManager.extractPartitionValues;
+import static com.google.common.collect.Sets.difference;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static io.trino.cache.CacheUtils.invalidateAllIf;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.plugin.hive.metastore.HivePartitionName.hivePartitionName;
 import static io.trino.plugin.hive.metastore.HiveTableName.hiveTableName;
-import static io.trino.plugin.hive.metastore.MetastoreUtil.makePartitionName;
 import static io.trino.plugin.hive.metastore.PartitionFilter.partitionFilter;
+import static io.trino.plugin.hive.metastore.cache.CachingHiveMetastore.ObjectType.OTHER;
+import static io.trino.plugin.hive.metastore.cache.CachingHiveMetastore.ObjectType.PARTITION;
+import static io.trino.plugin.hive.metastore.cache.CachingHiveMetastore.ObjectType.STATS;
+import static io.trino.plugin.hive.util.HiveUtil.makePartName;
+import static java.util.Collections.unmodifiableSet;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
@@ -92,7 +100,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  * Hive Metastore Cache
  */
 @ThreadSafe
-public class CachingHiveMetastore
+public final class CachingHiveMetastore
         implements HiveMetastore
 {
     public enum StatsRecording
@@ -101,161 +109,179 @@ public class CachingHiveMetastore
         DISABLED
     }
 
-    protected final HiveMetastore delegate;
+    public enum ObjectType
+    {
+        PARTITION,
+        STATS,
+        OTHER,
+    }
+
+    private final HiveMetastore delegate;
+    private final Set<ObjectType> cacheMissing;
     private final LoadingCache<String, Optional<Database>> databaseCache;
     private final LoadingCache<String, List<String>> databaseNamesCache;
-    private final LoadingCache<WithIdentity<HiveTableName>, Optional<Table>> tableCache;
-    private final LoadingCache<String, List<String>> tableNamesCache;
-    private final LoadingCache<TablesWithParameterCacheKey, List<String>> tablesWithParameterCache;
-    private final LoadingCache<WithIdentity<HiveTableName>, PartitionStatistics> tableStatisticsCache;
-    private final LoadingCache<WithIdentity<HivePartitionName>, PartitionStatistics> partitionStatisticsCache;
-    private final LoadingCache<String, List<String>> viewNamesCache;
-    private final LoadingCache<WithIdentity<HivePartitionName>, Optional<Partition>> partitionCache;
-    private final LoadingCache<WithIdentity<PartitionFilter>, Optional<List<String>>> partitionFilterCache;
+    private final LoadingCache<HiveTableName, Optional<Table>> tableCache;
+    private final LoadingCache<String, List<TableInfo>> tablesCacheNew;
+    private final Cache<HiveTableName, AtomicReference<Map<String, HiveColumnStatistics>>> tableColumnStatisticsCache;
+    private final Cache<HivePartitionName, AtomicReference<Map<String, HiveColumnStatistics>>> partitionStatisticsCache;
+    private final Cache<HivePartitionName, AtomicReference<Optional<Partition>>> partitionCache;
+    private final LoadingCache<PartitionFilter, Optional<List<String>>> partitionFilterCache;
     private final LoadingCache<UserTableKey, Set<HivePrivilegeInfo>> tablePrivilegesCache;
     private final LoadingCache<String, Set<String>> rolesCache;
     private final LoadingCache<HivePrincipal, Set<RoleGrant>> roleGrantsCache;
-    private final LoadingCache<String, Set<RoleGrant>> grantedPrincipalsCache;
     private final LoadingCache<String, Optional<String>> configValuesCache;
 
-    public static HiveMetastore cachingHiveMetastore(HiveMetastore delegate, Executor executor, CachingHiveMetastoreConfig config)
+    public static CachingHiveMetastore createPerTransactionCache(HiveMetastore delegate, long maximumSize)
     {
-        return cachingHiveMetastore(
+        return new CachingHiveMetastore(
                 delegate,
-                executor,
-                config.getMetastoreCacheTtl(),
-                config.getMetastoreRefreshInterval(),
-                config.getMetastoreCacheMaximumSize());
+                ImmutableSet.copyOf(ObjectType.values()),
+                new CacheFactory(maximumSize),
+                new CacheFactory(maximumSize),
+                new CacheFactory(maximumSize),
+                new CacheFactory(maximumSize));
     }
 
-    public static HiveMetastore cachingHiveMetastore(HiveMetastore delegate, Executor executor, Duration cacheTtl, Optional<Duration> refreshInterval, long maximumSize)
+    public static CachingHiveMetastore createCachingHiveMetastore(
+            HiveMetastore delegate,
+            Duration metadataCacheTtl,
+            Duration statsCacheTtl,
+            Optional<Duration> refreshInterval,
+            Executor refreshExecutor,
+            long maximumSize,
+            StatsRecording statsRecording,
+            boolean partitionCacheEnabled,
+            Set<ObjectType> cacheMissing)
     {
-        if (cacheTtl.toMillis() == 0 || maximumSize == 0) {
-            // caching is disabled
-            return delegate;
+        // refresh executor is only required when the refresh interval is set, but the executor is
+        // always set, so it is simpler to just enforce that
+        requireNonNull(refreshExecutor, "refreshExecutor is null");
+
+        long metadataCacheMillis = metadataCacheTtl.toMillis();
+        long statsCacheMillis = statsCacheTtl.toMillis();
+        checkArgument(metadataCacheMillis > 0 || statsCacheMillis > 0, "Cache not enabled");
+
+        OptionalLong refreshMillis = refreshInterval.stream().mapToLong(Duration::toMillis).findAny();
+
+        CacheFactory cacheFactory = CacheFactory.NEVER_CACHE;
+        CacheFactory partitionCacheFactory = CacheFactory.NEVER_CACHE;
+        if (metadataCacheMillis > 0) {
+            cacheFactory = new CacheFactory(OptionalLong.of(metadataCacheMillis), refreshMillis, Optional.of(refreshExecutor), maximumSize, statsRecording);
+            if (partitionCacheEnabled) {
+                partitionCacheFactory = cacheFactory;
+            }
+        }
+
+        CacheFactory statsCacheFactory = CacheFactory.NEVER_CACHE;
+        CacheFactory partitionStatsCacheFactory = CacheFactory.NEVER_CACHE;
+        if (statsCacheMillis > 0) {
+            statsCacheFactory = new CacheFactory(OptionalLong.of(statsCacheMillis), refreshMillis, Optional.of(refreshExecutor), maximumSize, statsRecording);
+            if (partitionCacheEnabled) {
+                partitionStatsCacheFactory = statsCacheFactory;
+            }
         }
 
         return new CachingHiveMetastore(
                 delegate,
-                executor,
-                OptionalLong.of(cacheTtl.toMillis()),
-                refreshInterval
-                        .map(Duration::toMillis)
-                        .map(OptionalLong::of)
-                        .orElseGet(OptionalLong::empty),
-                maximumSize,
-                StatsRecording.ENABLED);
+                cacheMissing,
+                cacheFactory,
+                partitionCacheFactory,
+                statsCacheFactory,
+                partitionStatsCacheFactory);
     }
 
-    public static CachingHiveMetastore memoizeMetastore(HiveMetastore delegate, long maximumSize)
-    {
-        return new CachingHiveMetastore(
-                delegate,
-                newDirectExecutorService(),
-                OptionalLong.empty(),
-                OptionalLong.empty(),
-                maximumSize,
-                StatsRecording.DISABLED);
-    }
-
-    protected CachingHiveMetastore(HiveMetastore delegate, Executor executor, OptionalLong expiresAfterWriteMillis, OptionalLong refreshMills, long maximumSize, StatsRecording statsRecording)
+    private CachingHiveMetastore(
+            HiveMetastore delegate,
+            Set<ObjectType> cacheMissing,
+            CacheFactory cacheFactory,
+            CacheFactory partitionCacheFactory,
+            CacheFactory statsCacheFactory,
+            CacheFactory partitionStatsCacheFactory)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
-        requireNonNull(executor, "executor is null");
+        this.cacheMissing = cacheMissing;
 
-        databaseNamesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadAllDatabases), executor));
+        databaseNamesCache = cacheFactory.buildCache(_ -> loadAllDatabases());
+        databaseCache = cacheFactory.buildCache(this::loadDatabase);
+        tablesCacheNew = cacheFactory.buildCache(this::loadTablesNew);
+        tableColumnStatisticsCache = statsCacheFactory.buildCache(this::refreshTableColumnStatistics);
+        tableCache = cacheFactory.buildCache(this::loadTable);
+        tablePrivilegesCache = cacheFactory.buildCache(key -> loadTablePrivileges(key.database(), key.table(), key.owner(), key.principal()));
+        rolesCache = cacheFactory.buildCache(_ -> loadRoles());
+        roleGrantsCache = cacheFactory.buildCache(this::loadRoleGrants);
+        configValuesCache = cacheFactory.buildCache(this::loadConfigValue);
 
-        databaseCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadDatabase), executor));
-
-        tableNamesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadAllTables), executor));
-
-        tablesWithParameterCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadTablesMatchingParameter), executor));
-
-        tableStatisticsCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadTableColumnStatistics), executor));
-
-        // disable refresh since it can't use the bulk loading and causes too many requests
-        partitionStatisticsCache = newCacheBuilder(expiresAfterWriteMillis, OptionalLong.empty(), maximumSize, statsRecording)
-                .build(asyncReloading(new CacheLoader<>()
-                {
-                    @Override
-                    public PartitionStatistics load(WithIdentity<HivePartitionName> key)
-                    {
-                        return loadPartitionColumnStatistics(key);
-                    }
-
-                    @Override
-                    public Map<WithIdentity<HivePartitionName>, PartitionStatistics> loadAll(Iterable<? extends WithIdentity<HivePartitionName>> keys)
-                    {
-                        return loadPartitionColumnStatistics(keys);
-                    }
-                }, executor));
-
-        tableCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadTable), executor));
-
-        viewNamesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadAllViews), executor));
-
-        partitionFilterCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadPartitionNamesByFilter), executor));
-
-        // disable refresh since it can't use the bulk loading and causes too many requests
-        partitionCache = newCacheBuilder(expiresAfterWriteMillis, OptionalLong.empty(), maximumSize, statsRecording)
-                .build(asyncReloading(new CacheLoader<>()
-                {
-                    @Override
-                    public Optional<Partition> load(WithIdentity<HivePartitionName> partitionName)
-                    {
-                        return loadPartitionByName(partitionName);
-                    }
-
-                    @Override
-                    public Map<WithIdentity<HivePartitionName>, Optional<Partition>> loadAll(Iterable<? extends WithIdentity<HivePartitionName>> partitionNames)
-                    {
-                        return loadPartitionsByNames(partitionNames);
-                    }
-                }, executor));
-
-        tablePrivilegesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(key -> loadTablePrivileges(key.getDatabase(), key.getTable(), key.getOwner(), key.getPrincipal())), executor));
-
-        rolesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadRoles), executor));
-
-        roleGrantsCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadRoleGrants), executor));
-
-        grantedPrincipalsCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadPrincipals), executor));
-
-        configValuesCache = newCacheBuilder(expiresAfterWriteMillis, refreshMills, maximumSize, statsRecording)
-                .build(asyncReloading(CacheLoader.from(this::loadConfigValue), executor));
+        partitionStatisticsCache = partitionStatsCacheFactory.buildBulkCache();
+        partitionFilterCache = partitionCacheFactory.buildCache(this::loadPartitionNamesByFilter);
+        partitionCache = partitionCacheFactory.buildBulkCache();
     }
 
     @Managed
     public void flushCache()
     {
         databaseNamesCache.invalidateAll();
-        tableNamesCache.invalidateAll();
-        viewNamesCache.invalidateAll();
+        tablesCacheNew.invalidateAll();
         databaseCache.invalidateAll();
         tableCache.invalidateAll();
         partitionCache.invalidateAll();
         partitionFilterCache.invalidateAll();
         tablePrivilegesCache.invalidateAll();
-        tableStatisticsCache.invalidateAll();
+        tableColumnStatisticsCache.invalidateAll();
         partitionStatisticsCache.invalidateAll();
         rolesCache.invalidateAll();
+    }
+
+    public void flushPartitionCache(String schemaName, String tableName, List<String> partitionColumns, List<String> partitionValues)
+    {
+        requireNonNull(schemaName, "schemaName is null");
+        requireNonNull(tableName, "tableName is null");
+        requireNonNull(partitionColumns, "partitionColumns is null");
+        requireNonNull(partitionValues, "partitionValues is null");
+
+        String providedPartitionName = makePartName(partitionColumns, partitionValues);
+        invalidatePartitionCache(schemaName, tableName, partitionNameToCheck -> partitionNameToCheck.map(value -> value.equals(providedPartitionName)).orElse(false));
+    }
+
+    private AtomicReference<Map<String, HiveColumnStatistics>> refreshTableColumnStatistics(HiveTableName tableName, AtomicReference<Map<String, HiveColumnStatistics>> currentValueHolder)
+    {
+        Map<String, HiveColumnStatistics> currentValue = currentValueHolder.get();
+        if (currentValue == null) {
+            // do not refresh empty value
+            return currentValueHolder;
+        }
+
+        // only refresh currently loaded columns
+        Map<String, HiveColumnStatistics> columnStatistics = delegate.getTableColumnStatistics(tableName.getDatabaseName(), tableName.getTableName(), currentValue.keySet());
+
+        // return new value holder to have only fresh data in case of concurrent loads
+        return new AtomicReference<>(columnStatistics);
     }
 
     private static <K, V> V get(LoadingCache<K, V> cache, K key)
     {
         try {
+            V value = cache.getUnchecked(key);
+            checkState(!(value instanceof Optional), "This must not be used for caches with Optional values, as it doesn't implement cacheMissing logic. Use getOptional()");
+            return value;
+        }
+        catch (UncheckedExecutionException e) {
+            throwIfInstanceOf(e.getCause(), TrinoException.class);
+            throw e;
+        }
+    }
+
+    private <K, V> Optional<V> getOptional(ObjectType objectType, LoadingCache<K, Optional<V>> cache, K key)
+    {
+        try {
+            Optional<V> value = cache.getIfPresent(key);
+            @SuppressWarnings("OptionalAssignedToNull")
+            boolean valueIsPresent = value != null;
+            if (valueIsPresent) {
+                if (value.isPresent() || cacheMissing.contains(objectType)) {
+                    return value;
+                }
+                cache.invalidate(key);
+            }
             return cache.getUnchecked(key);
         }
         catch (UncheckedExecutionException e) {
@@ -264,22 +290,123 @@ public class CachingHiveMetastore
         }
     }
 
-    private static <K, V> Map<K, V> getAll(LoadingCache<K, V> cache, Iterable<K> keys)
+    private static <K, V> V getWithValueHolder(Cache<K, AtomicReference<V>> cache, K key, Supplier<V> loader)
     {
-        try {
-            return cache.getAll(keys);
+        AtomicReference<V> valueHolder = uncheckedCacheGet(cache, key, AtomicReference::new);
+        V value = valueHolder.get();
+        if (value != null) {
+            return value;
         }
-        catch (ExecutionException | UncheckedExecutionException e) {
-            throwIfInstanceOf(e.getCause(), TrinoException.class);
-            throwIfUnchecked(e);
-            throw new UncheckedExecutionException(e);
+        value = loader.get();
+        if (value == null) {
+            throw new InvalidCacheLoadException("Failed to return a value for " + key);
         }
+        valueHolder.compareAndSet(null, value);
+        return value;
+    }
+
+    private static <K, V> V getIncrementally(
+            Cache<K, AtomicReference<V>> cache,
+            K key,
+            Predicate<V> isSufficient,
+            Supplier<V> loader,
+            Function<V, V> incrementalLoader,
+            BinaryOperator<V> merger)
+    {
+        AtomicReference<V> valueHolder = uncheckedCacheGet(cache, key, AtomicReference::new);
+        V oldValue = valueHolder.get();
+        if (oldValue != null && isSufficient.test(oldValue)) {
+            return oldValue;
+        }
+
+        V newValue = oldValue == null ? loader.get() : incrementalLoader.apply(oldValue);
+
+        verifyNotNull(newValue, "loader returned null for %s", key);
+
+        V merged = merger.apply(oldValue, newValue);
+        if (!valueHolder.compareAndSet(oldValue, merged)) {
+            // if the value changed in the valueHolder, we only add newly loaded value to be sure we have up-to-date value
+            valueHolder.accumulateAndGet(newValue, merger);
+        }
+        return merged;
+    }
+
+    private static <K, V> Map<K, V> getAll(Cache<K, AtomicReference<V>> cache, Iterable<K> keys, Function<Set<K>, Map<K, V>> bulkLoader)
+    {
+        ImmutableMap.Builder<K, V> result = ImmutableMap.builder();
+        ImmutableMap.Builder<K, AtomicReference<V>> toLoadBuilder = ImmutableMap.builder();
+
+        for (K key : keys) {
+            AtomicReference<V> valueHolder = uncheckedCacheGet(cache, key, AtomicReference::new);
+            V value = valueHolder.get();
+            if (value != null) {
+                result.put(key, value);
+            }
+            else {
+                toLoadBuilder.put(key, valueHolder);
+            }
+        }
+
+        Map<K, AtomicReference<V>> toLoad = toLoadBuilder.buildOrThrow();
+        if (toLoad.isEmpty()) {
+            return result.buildOrThrow();
+        }
+
+        Map<K, V> newEntries = bulkLoader.apply(unmodifiableSet(toLoad.keySet()));
+        toLoad.forEach((key, valueHolder) -> {
+            V value = newEntries.get(key);
+            if (value == null) {
+                throw new InvalidCacheLoadException("Failed to return a value for " + key);
+            }
+            result.put(key, value);
+            valueHolder.compareAndSet(null, value);
+        });
+
+        return result.buildOrThrow();
+    }
+
+    private static <K, V> Map<K, V> getAll(
+            Cache<K, AtomicReference<V>> cache,
+            Iterable<K> keys,
+            Function<Collection<K>, Map<K, V>> bulkLoader,
+            Predicate<V> isSufficient,
+            BinaryOperator<V> merger)
+    {
+        ImmutableMap.Builder<K, V> result = ImmutableMap.builder();
+        Map<K, AtomicReference<V>> toLoad = new HashMap<>();
+
+        keys.forEach(key -> {
+            // make sure the value holder is retrieved before the new values are loaded
+            // so that in case of invalidation, we will not set the stale value
+            AtomicReference<V> currentValueHolder = uncheckedCacheGet(cache, key, AtomicReference::new);
+            V currentValue = currentValueHolder.get();
+            if (currentValue != null && isSufficient.test(currentValue)) {
+                result.put(key, currentValue);
+            }
+            else {
+                toLoad.put(key, currentValueHolder);
+            }
+        });
+
+        if (toLoad.isEmpty()) {
+            return result.buildOrThrow();
+        }
+
+        Map<K, V> newEntries = bulkLoader.apply(toLoad.keySet());
+        toLoad.forEach((key, valueHolder) -> {
+            V newValue = newEntries.get(key);
+            verifyNotNull(newValue, "loader returned null for %s", key);
+            V merged = valueHolder.accumulateAndGet(newValue, merger);
+            result.put(key, merged);
+        });
+
+        return result.buildOrThrow();
     }
 
     @Override
     public Optional<Database> getDatabase(String databaseName)
     {
-        return get(databaseCache, databaseName);
+        return getOptional(OTHER, databaseCache, databaseName);
     }
 
     private Optional<Database> loadDatabase(String databaseName)
@@ -298,176 +425,151 @@ public class CachingHiveMetastore
         return delegate.getAllDatabases();
     }
 
-    private Table getExistingTable(HiveIdentity identity, String databaseName, String tableName)
+    @Override
+    public Optional<Table> getTable(String databaseName, String tableName)
     {
-        return getTable(identity, databaseName, tableName)
-                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+        return getOptional(OTHER, tableCache, hiveTableName(databaseName, tableName));
+    }
+
+    private Optional<Table> loadTable(HiveTableName hiveTableName)
+    {
+        return delegate.getTable(hiveTableName.getDatabaseName(), hiveTableName.getTableName());
     }
 
     @Override
-    public Optional<Table> getTable(HiveIdentity identity, String databaseName, String tableName)
+    public Map<String, HiveColumnStatistics> getTableColumnStatistics(String databaseName, String tableName, Set<String> columnNames)
     {
-        identity = updateIdentity(identity);
-        return get(tableCache, new WithIdentity<>(identity, hiveTableName(databaseName, tableName)));
+        checkArgument(!columnNames.isEmpty(), "columnNames is empty");
+        Map<String, HiveColumnStatistics> columnStatistics = getIncrementally(
+                tableColumnStatisticsCache,
+                hiveTableName(databaseName, tableName),
+                currentStatistics -> currentStatistics.keySet().containsAll(columnNames),
+                () -> delegate.getTableColumnStatistics(databaseName, tableName, columnNames),
+                currentStatistics -> {
+                    SetView<String> missingColumns = difference(columnNames, currentStatistics.keySet());
+                    return delegate.getTableColumnStatistics(databaseName, tableName, missingColumns);
+                },
+                (currentStats, newStats) -> mergeColumnStatistics(currentStats, newStats, columnNames));
+        // HiveColumnStatistics.empty() are removed to make output consistent with non-cached metastore which simplifies testing
+        return removeEmptyColumnStatistics(columnNames, columnStatistics);
     }
 
     @Override
-    public Set<ColumnStatisticType> getSupportedColumnStatistics(Type type)
+    public Map<String, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(String databaseName, String tableName, Set<String> partitionNames, Set<String> columnNames)
     {
-        return delegate.getSupportedColumnStatistics(type);
-    }
-
-    private Optional<Table> loadTable(WithIdentity<HiveTableName> hiveTableName)
-    {
-        return delegate.getTable(hiveTableName.getIdentity(), hiveTableName.key.getDatabaseName(), hiveTableName.key.getTableName());
-    }
-
-    @Override
-    public PartitionStatistics getTableStatistics(HiveIdentity identity, Table table)
-    {
-        return get(tableStatisticsCache, new WithIdentity<>(updateIdentity(identity), hiveTableName(table.getDatabaseName(), table.getTableName())));
-    }
-
-    private PartitionStatistics loadTableColumnStatistics(WithIdentity<HiveTableName> hiveTableName)
-    {
-        HiveTableName tableName = hiveTableName.getKey();
-        Table table = getExistingTable(hiveTableName.getIdentity(), tableName.getDatabaseName(), tableName.getTableName());
-        return delegate.getTableStatistics(hiveTableName.getIdentity(), table);
+        checkArgument(!columnNames.isEmpty(), "columnNames is empty");
+        HiveTableName hiveTableName = hiveTableName(databaseName, tableName);
+        List<HivePartitionName> hivePartitionNames = partitionNames.stream().map(partitionName -> hivePartitionName(hiveTableName, partitionName)).toList();
+        Map<HivePartitionName, Map<String, HiveColumnStatistics>> statistics = getAll(
+                partitionStatisticsCache,
+                hivePartitionNames,
+                missingPartitions -> loadPartitionsColumnStatistics(databaseName, tableName, columnNames, missingPartitions),
+                currentStats -> currentStats.keySet().containsAll(columnNames),
+                (currentStats, newStats) -> mergeColumnStatistics(currentStats, newStats, columnNames));
+        // HiveColumnStatistics.empty() are removed to make output consistent with non-cached metastore which simplifies testing
+        return statistics.entrySet().stream()
+                .collect(toImmutableMap(
+                        entry -> entry.getKey().getPartitionName().orElseThrow(),
+                        entry -> removeEmptyColumnStatistics(columnNames, entry.getValue())));
     }
 
     @Override
-    public Map<String, PartitionStatistics> getPartitionStatistics(HiveIdentity identity, Table table, List<Partition> partitions)
+    public boolean useSparkTableStatistics()
     {
-        HiveTableName hiveTableName = hiveTableName(table.getDatabaseName(), table.getTableName());
-        List<WithIdentity<HivePartitionName>> partitionNames = partitions.stream()
-                .map(partition -> new WithIdentity<>(updateIdentity(identity), hivePartitionName(hiveTableName, makePartitionName(table, partition))))
-                .collect(toImmutableList());
-        Map<WithIdentity<HivePartitionName>, PartitionStatistics> statistics = getAll(partitionStatisticsCache, partitionNames);
-        return statistics.entrySet()
-                .stream()
-                .collect(toImmutableMap(entry -> entry.getKey().getKey().getPartitionName().get(), Entry::getValue));
+        return delegate.useSparkTableStatistics();
     }
 
-    private PartitionStatistics loadPartitionColumnStatistics(WithIdentity<HivePartitionName> partition)
+    private static ImmutableMap<String, HiveColumnStatistics> removeEmptyColumnStatistics(Set<String> columnNames, Map<String, HiveColumnStatistics> columnStatistics)
     {
-        HiveTableName tableName = partition.getKey().getHiveTableName();
-        String partitionName = partition.getKey().getPartitionName().get();
-        Table table = getExistingTable(partition.getIdentity(), tableName.getDatabaseName(), tableName.getTableName());
-        Map<String, PartitionStatistics> partitionStatistics = delegate.getPartitionStatistics(
-                partition.getIdentity(),
-                table,
-                ImmutableList.of(getExistingPartition(partition.getIdentity(), table, partition.getKey().getPartitionValues())));
-        return partitionStatistics.get(partitionName);
+        return columnStatistics.entrySet().stream()
+                .filter(entry -> columnNames.contains(entry.getKey()) && !entry.getValue().equals(HiveColumnStatistics.empty()))
+                .collect(toImmutableMap(Entry::getKey, Entry::getValue));
     }
 
-    private Map<WithIdentity<HivePartitionName>, PartitionStatistics> loadPartitionColumnStatistics(Iterable<? extends WithIdentity<HivePartitionName>> keys)
+    private Map<String, HiveColumnStatistics> mergeColumnStatistics(Map<String, HiveColumnStatistics> currentStats, Map<String, HiveColumnStatistics> newStats, Set<String> dataColumns)
     {
-        SetMultimap<WithIdentity<HiveTableName>, WithIdentity<HivePartitionName>> tablePartitions = stream(keys)
-                .collect(toImmutableSetMultimap(value -> new WithIdentity<>(value.getIdentity(), value.getKey().getHiveTableName()), Function.identity()));
-        ImmutableMap.Builder<WithIdentity<HivePartitionName>, PartitionStatistics> result = ImmutableMap.builder();
-        tablePartitions.keySet().forEach(tableName -> {
-            Set<WithIdentity<HivePartitionName>> partitionNames = tablePartitions.get(tableName);
-            Set<String> partitionNameStrings = partitionNames.stream()
-                    .map(partitionName -> partitionName.getKey().getPartitionName().get())
-                    .collect(toImmutableSet());
-            Table table = getExistingTable(tableName.getIdentity(), tableName.getKey().getDatabaseName(), tableName.getKey().getTableName());
-            List<Partition> partitions = getExistingPartitionsByNames(tableName.getIdentity(), table, ImmutableList.copyOf(partitionNameStrings));
-            Map<String, PartitionStatistics> statisticsByPartitionName = delegate.getPartitionStatistics(tableName.getIdentity(), table, partitions);
-            for (WithIdentity<HivePartitionName> partitionName : partitionNames) {
-                String stringNameForPartition = partitionName.getKey().getPartitionName().get();
-                result.put(partitionName, statisticsByPartitionName.get(stringNameForPartition));
-            }
-        });
-        return result.build();
+        requireNonNull(newStats, "newStats is null");
+        ImmutableMap.Builder<String, HiveColumnStatistics> columnStatisticsBuilder = ImmutableMap.builder();
+        // Populate empty statistics for all requested columns to cache absence of column statistics for future requests.
+        if (cacheMissing.contains(STATS)) {
+            columnStatisticsBuilder.putAll(Iterables.transform(
+                    dataColumns,
+                    column -> new AbstractMap.SimpleEntry<>(column, HiveColumnStatistics.empty())));
+        }
+        if (currentStats != null) {
+            columnStatisticsBuilder.putAll(currentStats);
+        }
+        columnStatisticsBuilder.putAll(newStats);
+        return columnStatisticsBuilder.buildKeepingLast();
+    }
+
+    private Map<HivePartitionName, Map<String, HiveColumnStatistics>> loadPartitionsColumnStatistics(
+            String databaseName,
+            String tableName,
+            Set<String> columnNames,
+            Collection<HivePartitionName> partitionNamesToLoad)
+    {
+        if (partitionNamesToLoad.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        Set<String> partitionsToLoad = partitionNamesToLoad.stream()
+                .map(partitionName -> partitionName.getPartitionName().orElseThrow())
+                .collect(toImmutableSet());
+        Map<String, Map<String, HiveColumnStatistics>> columnStatistics = delegate.getPartitionColumnStatistics(databaseName, tableName, partitionsToLoad, columnNames);
+
+        ImmutableMap.Builder<HivePartitionName, Map<String, HiveColumnStatistics>> result = ImmutableMap.builder();
+        for (HivePartitionName partitionName : partitionNamesToLoad) {
+            result.put(partitionName, columnStatistics.getOrDefault(partitionName.getPartitionName().orElseThrow(), ImmutableMap.of()));
+        }
+        return result.buildOrThrow();
     }
 
     @Override
-    public void updateTableStatistics(HiveIdentity identity, String databaseName, String tableName, AcidTransaction transaction, Function<PartitionStatistics, PartitionStatistics> update)
+    public void updateTableStatistics(String databaseName, String tableName, OptionalLong acidWriteId, StatisticsUpdateMode mode, PartitionStatistics statisticsUpdate)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.updateTableStatistics(identity, databaseName, tableName, transaction, update);
+            delegate.updateTableStatistics(databaseName, tableName, acidWriteId, mode, statisticsUpdate);
         }
         finally {
             HiveTableName hiveTableName = hiveTableName(databaseName, tableName);
-            tableStatisticsCache.invalidate(new WithIdentity<>(identity, hiveTableName));
+            tableColumnStatisticsCache.invalidate(hiveTableName);
             // basic stats are stored as table properties
-            tableCache.invalidate(new WithIdentity<>(identity, hiveTableName));
+            tableCache.invalidate(hiveTableName);
         }
     }
 
     @Override
-    public void updatePartitionStatistics(HiveIdentity identity, Table table, String partitionName, Function<PartitionStatistics, PartitionStatistics> update)
-    {
-        identity = updateIdentity(identity);
-        try {
-            delegate.updatePartitionStatistics(identity, table, partitionName, update);
-        }
-        finally {
-            HivePartitionName hivePartitionName = hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), partitionName);
-            partitionStatisticsCache.invalidate(new WithIdentity<>(identity, hivePartitionName));
-            // basic stats are stored as partition properties
-            partitionCache.invalidate(new WithIdentity<>(identity, hivePartitionName));
-        }
-    }
-
-    @Override
-    public void updatePartitionStatistics(HiveIdentity identity, Table table, Map<String, Function<PartitionStatistics, PartitionStatistics>> updates)
+    public void updatePartitionStatistics(Table table, StatisticsUpdateMode mode, Map<String, PartitionStatistics> partitionUpdates)
     {
         try {
-            delegate.updatePartitionStatistics(updateIdentity(identity), table, updates);
+            delegate.updatePartitionStatistics(table, mode, partitionUpdates);
         }
         finally {
-            HiveIdentity hiveIdentity = updateIdentity(identity);
-            updates.forEach((partitionName, update) -> {
+            partitionUpdates.keySet().forEach(partitionName -> {
                 HivePartitionName hivePartitionName = hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), partitionName);
-                partitionStatisticsCache.invalidate(new WithIdentity<>(hiveIdentity, hivePartitionName));
+                partitionStatisticsCache.invalidate(hivePartitionName);
                 // basic stats are stored as partition properties
-                partitionCache.invalidate(new WithIdentity<>(hiveIdentity, hivePartitionName));
+                partitionCache.invalidate(hivePartitionName);
             });
         }
     }
 
     @Override
-    public List<String> getAllTables(String databaseName)
+    public List<TableInfo> getTables(String databaseName)
     {
-        return get(tableNamesCache, databaseName);
+        return get(tablesCacheNew, databaseName);
     }
 
-    private List<String> loadAllTables(String databaseName)
+    private List<TableInfo> loadTablesNew(String databaseName)
     {
-        return delegate.getAllTables(databaseName);
-    }
-
-    @Override
-    public List<String> getTablesWithParameter(String databaseName, String parameterKey, String parameterValue)
-    {
-        TablesWithParameterCacheKey key = new TablesWithParameterCacheKey(databaseName, parameterKey, parameterValue);
-        return get(tablesWithParameterCache, key);
-    }
-
-    private List<String> loadTablesMatchingParameter(TablesWithParameterCacheKey key)
-    {
-        return delegate.getTablesWithParameter(key.getDatabaseName(), key.getParameterKey(), key.getParameterValue());
+        return delegate.getTables(databaseName);
     }
 
     @Override
-    public List<String> getAllViews(String databaseName)
+    public void createDatabase(Database database)
     {
-        return get(viewNamesCache, databaseName);
-    }
-
-    private List<String> loadAllViews(String databaseName)
-    {
-        return delegate.getAllViews(databaseName);
-    }
-
-    @Override
-    public void createDatabase(HiveIdentity identity, Database database)
-    {
-        identity = updateIdentity(identity);
         try {
-            delegate.createDatabase(identity, database);
+            delegate.createDatabase(database);
         }
         finally {
             invalidateDatabase(database.getDatabaseName());
@@ -475,11 +577,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void dropDatabase(HiveIdentity identity, String databaseName)
+    public void dropDatabase(String databaseName, boolean deleteData)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.dropDatabase(identity, databaseName);
+            delegate.dropDatabase(databaseName, deleteData);
         }
         finally {
             invalidateDatabase(databaseName);
@@ -487,11 +588,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void renameDatabase(HiveIdentity identity, String databaseName, String newDatabaseName)
+    public void renameDatabase(String databaseName, String newDatabaseName)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.renameDatabase(identity, databaseName, newDatabaseName);
+            delegate.renameDatabase(databaseName, newDatabaseName);
         }
         finally {
             invalidateDatabase(databaseName);
@@ -500,29 +600,27 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void setDatabaseOwner(HiveIdentity identity, String databaseName, HivePrincipal principal)
+    public void setDatabaseOwner(String databaseName, HivePrincipal principal)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.setDatabaseOwner(identity, databaseName, principal);
+            delegate.setDatabaseOwner(databaseName, principal);
         }
         finally {
             invalidateDatabase(databaseName);
         }
     }
 
-    protected void invalidateDatabase(String databaseName)
+    private void invalidateDatabase(String databaseName)
     {
         databaseCache.invalidate(databaseName);
         databaseNamesCache.invalidateAll();
     }
 
     @Override
-    public void createTable(HiveIdentity identity, Table table, PrincipalPrivileges principalPrivileges)
+    public void createTable(Table table, PrincipalPrivileges principalPrivileges)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.createTable(identity, table, principalPrivileges);
+            delegate.createTable(table, principalPrivileges);
         }
         finally {
             invalidateTable(table.getDatabaseName(), table.getTableName());
@@ -530,11 +628,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void dropTable(HiveIdentity identity, String databaseName, String tableName, boolean deleteData)
+    public void dropTable(String databaseName, String tableName, boolean deleteData)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.dropTable(identity, databaseName, tableName, deleteData);
+            delegate.dropTable(databaseName, tableName, deleteData);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -542,11 +639,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void replaceTable(HiveIdentity identity, String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges)
+    public void replaceTable(String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.replaceTable(identity, databaseName, tableName, newTable, principalPrivileges);
+            delegate.replaceTable(databaseName, tableName, newTable, principalPrivileges);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -555,11 +651,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void renameTable(HiveIdentity identity, String databaseName, String tableName, String newDatabaseName, String newTableName)
+    public void renameTable(String databaseName, String tableName, String newDatabaseName, String newTableName)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.renameTable(identity, databaseName, tableName, newDatabaseName, newTableName);
+            delegate.renameTable(databaseName, tableName, newDatabaseName, newTableName);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -568,11 +663,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void commentTable(HiveIdentity identity, String databaseName, String tableName, Optional<String> comment)
+    public void commentTable(String databaseName, String tableName, Optional<String> comment)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.commentTable(identity, databaseName, tableName, comment);
+            delegate.commentTable(databaseName, tableName, comment);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -580,11 +674,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void setTableOwner(HiveIdentity identity, String databaseName, String tableName, HivePrincipal principal)
+    public void setTableOwner(String databaseName, String tableName, HivePrincipal principal)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.setTableOwner(identity, databaseName, tableName, principal);
+            delegate.setTableOwner(databaseName, tableName, principal);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -592,11 +685,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void commentColumn(HiveIdentity identity, String databaseName, String tableName, String columnName, Optional<String> comment)
+    public void commentColumn(String databaseName, String tableName, String columnName, Optional<String> comment)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.commentColumn(identity, databaseName, tableName, columnName, comment);
+            delegate.commentColumn(databaseName, tableName, columnName, comment);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -604,11 +696,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void addColumn(HiveIdentity identity, String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
+    public void addColumn(String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.addColumn(identity, databaseName, tableName, columnName, columnType, columnComment);
+            delegate.addColumn(databaseName, tableName, columnName, columnType, columnComment);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -616,11 +707,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void renameColumn(HiveIdentity identity, String databaseName, String tableName, String oldColumnName, String newColumnName)
+    public void renameColumn(String databaseName, String tableName, String oldColumnName, String newColumnName)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.renameColumn(identity, databaseName, tableName, oldColumnName, newColumnName);
+            delegate.renameColumn(databaseName, tableName, oldColumnName, newColumnName);
         }
         finally {
             invalidateTable(databaseName, tableName);
@@ -628,141 +718,96 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void dropColumn(HiveIdentity identity, String databaseName, String tableName, String columnName)
+    public void dropColumn(String databaseName, String tableName, String columnName)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.dropColumn(identity, databaseName, tableName, columnName);
+            delegate.dropColumn(databaseName, tableName, columnName);
         }
         finally {
             invalidateTable(databaseName, tableName);
         }
     }
 
-    protected void invalidateTable(String databaseName, String tableName)
+    public void invalidateTable(String databaseName, String tableName)
     {
-        invalidateTableCache(databaseName, tableName);
-        tableNamesCache.invalidate(databaseName);
-        viewNamesCache.invalidate(databaseName);
-        tablePrivilegesCache.asMap().keySet().stream()
-                .filter(userTableKey -> userTableKey.matches(databaseName, tableName))
-                .forEach(tablePrivilegesCache::invalidate);
-        invalidateTableStatisticsCache(databaseName, tableName);
+        HiveTableName hiveTableName = new HiveTableName(databaseName, tableName);
+        tableCache.invalidate(hiveTableName);
+        tablesCacheNew.invalidate(databaseName);
+        invalidateAllIf(tablePrivilegesCache, userTableKey -> userTableKey.matches(databaseName, tableName));
+        tableColumnStatisticsCache.invalidate(hiveTableName);
         invalidatePartitionCache(databaseName, tableName);
     }
 
-    private void invalidateTableCache(String databaseName, String tableName)
+    @Override
+    public Optional<Partition> getPartition(Table table, List<String> partitionValues)
     {
-        tableCache.asMap().keySet().stream()
-                .filter(table -> table.getKey().getDatabaseName().equals(databaseName) && table.getKey().getTableName().equals(tableName))
-                .forEach(tableCache::invalidate);
-    }
-
-    private void invalidateTableStatisticsCache(String databaseName, String tableName)
-    {
-        tableStatisticsCache.asMap().keySet().stream()
-                .filter(table -> table.getKey().getDatabaseName().equals(databaseName) && table.getKey().getTableName().equals(tableName))
-                .forEach(tableCache::invalidate);
-    }
-
-    private Partition getExistingPartition(HiveIdentity identity, Table table, List<String> partitionValues)
-    {
-        return getPartition(identity, table, partitionValues)
-                .orElseThrow(() -> new PartitionNotFoundException(table.getSchemaTableName(), partitionValues));
-    }
-
-    private List<Partition> getExistingPartitionsByNames(HiveIdentity identity, Table table, List<String> partitionNames)
-    {
-        Map<String, Partition> partitions = getPartitionsByNames(identity, table, partitionNames).entrySet().stream()
-                .map(entry -> immutableEntry(entry.getKey(), entry.getValue().orElseThrow(() ->
-                        new PartitionNotFoundException(table.getSchemaTableName(), extractPartitionValues(entry.getKey())))))
-                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
-
-        return partitionNames.stream()
-                .map(partitions::get)
-                .collect(toImmutableList());
+        return getWithValueHolder(partitionCache, hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), partitionValues), () -> delegate.getPartition(table, partitionValues));
     }
 
     @Override
-    public Optional<Partition> getPartition(HiveIdentity identity, Table table, List<String> partitionValues)
+    public Optional<List<String>> getPartitionNamesByFilter(
+            String databaseName,
+            String tableName,
+            List<String> columnNames,
+            TupleDomain<String> partitionKeysFilter)
     {
-        return get(partitionCache, new WithIdentity<>(updateIdentity(identity), hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), partitionValues)));
+        return getOptional(PARTITION, partitionFilterCache, partitionFilter(databaseName, tableName, columnNames, partitionKeysFilter));
     }
 
-    @Override
-    public Optional<List<String>> getPartitionNamesByFilter(HiveIdentity identity, String databaseName, String tableName, List<String> columnNames, TupleDomain<String> partitionKeysFilter)
-    {
-        return get(partitionFilterCache, new WithIdentity<>(updateIdentity(identity), partitionFilter(databaseName, tableName, columnNames, partitionKeysFilter)));
-    }
-
-    private Optional<List<String>> loadPartitionNamesByFilter(WithIdentity<PartitionFilter> partitionFilter)
+    private Optional<List<String>> loadPartitionNamesByFilter(PartitionFilter partitionFilter)
     {
         return delegate.getPartitionNamesByFilter(
-                partitionFilter.getIdentity(),
-                partitionFilter.getKey().getHiveTableName().getDatabaseName(),
-                partitionFilter.getKey().getHiveTableName().getTableName(),
-                partitionFilter.getKey().getPartitionColumnNames(),
-                partitionFilter.getKey().getPartitionKeysFilter());
+                partitionFilter.getHiveTableName().getDatabaseName(),
+                partitionFilter.getHiveTableName().getTableName(),
+                partitionFilter.getPartitionColumnNames(),
+                partitionFilter.getPartitionKeysFilter());
     }
 
     @Override
-    public Map<String, Optional<Partition>> getPartitionsByNames(HiveIdentity identity, Table table, List<String> partitionNames)
+    public Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
     {
-        List<WithIdentity<HivePartitionName>> names = partitionNames.stream()
-                .map(name -> new WithIdentity<>(updateIdentity(identity), hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), name)))
+        List<HivePartitionName> names = partitionNames.stream()
+                .map(name -> hivePartitionName(hiveTableName(table.getDatabaseName(), table.getTableName()), name))
                 .collect(toImmutableList());
 
-        Map<WithIdentity<HivePartitionName>, Optional<Partition>> all = getAll(partitionCache, names);
+        Map<HivePartitionName, Optional<Partition>> all = getAll(
+                partitionCache,
+                names,
+                namesToLoad -> loadPartitionsByNames(table, namesToLoad));
         ImmutableMap.Builder<String, Optional<Partition>> partitionsByName = ImmutableMap.builder();
-        for (Entry<WithIdentity<HivePartitionName>, Optional<Partition>> entry : all.entrySet()) {
-            partitionsByName.put(entry.getKey().getKey().getPartitionName().get(), entry.getValue());
+        for (Entry<HivePartitionName, Optional<Partition>> entry : all.entrySet()) {
+            partitionsByName.put(entry.getKey().getPartitionName().orElseThrow(), entry.getValue());
         }
-        return partitionsByName.build();
+        return partitionsByName.buildOrThrow();
     }
 
-    private Optional<Partition> loadPartitionByName(WithIdentity<HivePartitionName> partitionName)
-    {
-        HiveTableName hiveTableName = partitionName.getKey().getHiveTableName();
-        return getTable(partitionName.getIdentity(), hiveTableName.getDatabaseName(), hiveTableName.getTableName())
-                .flatMap(table -> delegate.getPartition(partitionName.getIdentity(), table, partitionName.getKey().getPartitionValues()));
-    }
-
-    private Map<WithIdentity<HivePartitionName>, Optional<Partition>> loadPartitionsByNames(Iterable<? extends WithIdentity<HivePartitionName>> partitionNames)
+    private Map<HivePartitionName, Optional<Partition>> loadPartitionsByNames(Table table, Iterable<? extends HivePartitionName> partitionNames)
     {
         requireNonNull(partitionNames, "partitionNames is null");
         checkArgument(!Iterables.isEmpty(partitionNames), "partitionNames is empty");
 
-        WithIdentity<HivePartitionName> firstPartition = Iterables.get(partitionNames, 0);
+        HivePartitionName firstPartition = Iterables.get(partitionNames, 0);
 
-        HiveTableName hiveTableName = firstPartition.getKey().getHiveTableName();
-        HiveIdentity identity = updateIdentity(firstPartition.getIdentity());
-        Optional<Table> table = getTable(identity, hiveTableName.getDatabaseName(), hiveTableName.getTableName());
-        if (table.isEmpty()) {
-            return stream(partitionNames)
-                    .collect(toImmutableMap(name -> name, name -> Optional.empty()));
-        }
-
+        HiveTableName hiveTableName = firstPartition.getHiveTableName();
         List<String> partitionsToFetch = new ArrayList<>();
-        for (WithIdentity<HivePartitionName> partitionName : partitionNames) {
-            checkArgument(partitionName.getKey().getHiveTableName().equals(hiveTableName), "Expected table name %s but got %s", hiveTableName, partitionName.getKey().getHiveTableName());
-            checkArgument(identity.equals(partitionName.getIdentity()), "Expected identity %s but got %s", identity, partitionName.getIdentity());
-            partitionsToFetch.add(partitionName.getKey().getPartitionName().get());
+        for (HivePartitionName partitionName : partitionNames) {
+            checkArgument(partitionName.getHiveTableName().equals(hiveTableName), "Expected table name %s but got %s", hiveTableName, partitionName.getHiveTableName());
+            partitionsToFetch.add(partitionName.getPartitionName().orElseThrow());
         }
 
-        ImmutableMap.Builder<WithIdentity<HivePartitionName>, Optional<Partition>> partitions = ImmutableMap.builder();
-        Map<String, Optional<Partition>> partitionsByNames = delegate.getPartitionsByNames(identity, table.get(), partitionsToFetch);
-        for (WithIdentity<HivePartitionName> partitionName : partitionNames) {
-            partitions.put(partitionName, partitionsByNames.getOrDefault(partitionName.getKey().getPartitionName().get(), Optional.empty()));
+        ImmutableMap.Builder<HivePartitionName, Optional<Partition>> partitions = ImmutableMap.builder();
+        Map<String, Optional<Partition>> partitionsByNames = delegate.getPartitionsByNames(table, partitionsToFetch);
+        for (HivePartitionName partitionName : partitionNames) {
+            partitions.put(partitionName, partitionsByNames.getOrDefault(partitionName.getPartitionName().orElseThrow(), Optional.empty()));
         }
-        return partitions.build();
+        return partitions.buildOrThrow();
     }
 
     @Override
-    public void addPartitions(HiveIdentity identity, String databaseName, String tableName, List<PartitionWithStatistics> partitions)
+    public void addPartitions(String databaseName, String tableName, List<PartitionWithStatistics> partitions)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.addPartitions(identity, databaseName, tableName, partitions);
+            delegate.addPartitions(databaseName, tableName, partitions);
         }
         finally {
             // todo do we need to invalidate all partitions?
@@ -771,11 +816,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void dropPartition(HiveIdentity identity, String databaseName, String tableName, List<String> parts, boolean deleteData)
+    public void dropPartition(String databaseName, String tableName, List<String> parts, boolean deleteData)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.dropPartition(identity, databaseName, tableName, parts, deleteData);
+            delegate.dropPartition(databaseName, tableName, parts, deleteData);
         }
         finally {
             invalidatePartitionCache(databaseName, tableName);
@@ -783,11 +827,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void alterPartition(HiveIdentity identity, String databaseName, String tableName, PartitionWithStatistics partition)
+    public void alterPartition(String databaseName, String tableName, PartitionWithStatistics partition)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.alterPartition(identity, databaseName, tableName, partition);
+            delegate.alterPartition(databaseName, tableName, partition);
         }
         finally {
             invalidatePartitionCache(databaseName, tableName);
@@ -851,12 +894,6 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public Set<RoleGrant> listGrantedPrincipals(String role)
-    {
-        return get(grantedPrincipalsCache, role);
-    }
-
-    @Override
     public Set<RoleGrant> listRoleGrants(HivePrincipal principal)
     {
         return get(roleGrantsCache, principal);
@@ -867,30 +904,28 @@ public class CachingHiveMetastore
         return delegate.listRoleGrants(principal);
     }
 
-    private Set<RoleGrant> loadPrincipals(String role)
-    {
-        return delegate.listGrantedPrincipals(role);
-    }
-
     private void invalidatePartitionCache(String databaseName, String tableName)
     {
+        invalidatePartitionCache(databaseName, tableName, partitionName -> true);
+    }
+
+    private void invalidatePartitionCache(String databaseName, String tableName, Predicate<Optional<String>> partitionPredicate)
+    {
         HiveTableName hiveTableName = hiveTableName(databaseName, tableName);
-        partitionCache.asMap().keySet().stream()
-                .filter(partitionName -> partitionName.getKey().getHiveTableName().equals(hiveTableName))
-                .forEach(partitionCache::invalidate);
-        partitionFilterCache.asMap().keySet().stream()
-                .filter(partitionFilter -> partitionFilter.getKey().getHiveTableName().equals(hiveTableName))
-                .forEach(partitionFilterCache::invalidate);
-        partitionStatisticsCache.asMap().keySet().stream()
-                .filter(partitionFilter -> partitionFilter.getKey().getHiveTableName().equals(hiveTableName))
-                .forEach(partitionStatisticsCache::invalidate);
+
+        Predicate<HivePartitionName> hivePartitionPredicate = partitionName -> partitionName.getHiveTableName().equals(hiveTableName) &&
+                partitionPredicate.test(partitionName.getPartitionName());
+
+        invalidateAllIf(partitionCache, hivePartitionPredicate);
+        invalidateAllIf(partitionFilterCache, partitionFilter -> partitionFilter.getHiveTableName().equals(hiveTableName));
+        invalidateAllIf(partitionStatisticsCache, hivePartitionPredicate);
     }
 
     @Override
-    public void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, Set<HivePrivilegeInfo> privileges)
+    public void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
     {
         try {
-            delegate.grantTablePrivileges(databaseName, tableName, tableOwner, grantee, privileges);
+            delegate.grantTablePrivileges(databaseName, tableName, tableOwner, grantee, grantor, privileges, grantOption);
         }
         finally {
             invalidateTablePrivilegeCacheEntries(databaseName, tableName, tableOwner, grantee);
@@ -898,10 +933,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, Set<HivePrivilegeInfo> privileges)
+    public void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
     {
         try {
-            delegate.revokeTablePrivileges(databaseName, tableName, tableOwner, grantee, privileges);
+            delegate.revokeTablePrivileges(databaseName, tableName, tableOwner, grantee, grantor, privileges, grantOption);
         }
         finally {
             invalidateTablePrivilegeCacheEntries(databaseName, tableName, tableOwner, grantee);
@@ -910,13 +945,13 @@ public class CachingHiveMetastore
 
     private void invalidateTablePrivilegeCacheEntries(String databaseName, String tableName, String tableOwner, HivePrincipal grantee)
     {
-        // some callers of xxxxTablePrivileges use Optional.of(grantee), some Optional.empty() (to get all privileges), so have to invalidate them both
-        tablePrivilegesCache.invalidate(new UserTableKey(Optional.of(grantee), databaseName, tableName, tableOwner));
-        tablePrivilegesCache.invalidate(new UserTableKey(Optional.empty(), databaseName, tableName, tableOwner));
+        // some callers of table privilege methods use Optional.of(grantee), some Optional.empty() (to get all privileges), so have to invalidate them both
+        tablePrivilegesCache.invalidate(new UserTableKey(Optional.of(grantee), databaseName, tableName, Optional.of(tableOwner)));
+        tablePrivilegesCache.invalidate(new UserTableKey(Optional.empty(), databaseName, tableName, Optional.of(tableOwner)));
     }
 
     @Override
-    public Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, String tableOwner, Optional<HivePrincipal> principal)
+    public Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, Optional<String> tableOwner, Optional<HivePrincipal> principal)
     {
         return get(tablePrivilegesCache, new UserTableKey(principal, databaseName, tableName, tableOwner));
     }
@@ -924,7 +959,7 @@ public class CachingHiveMetastore
     @Override
     public Optional<String> getConfigValue(String name)
     {
-        return get(configValuesCache, name);
+        return getOptional(OTHER, configValuesCache, name);
     }
 
     private Optional<String> loadConfigValue(String name)
@@ -933,63 +968,81 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public long openTransaction(HiveIdentity identity)
+    public void checkSupportsTransactions()
     {
-        return delegate.openTransaction(identity);
+        delegate.checkSupportsTransactions();
     }
 
     @Override
-    public void commitTransaction(HiveIdentity identity, long transactionId)
+    public long openTransaction(AcidTransactionOwner transactionOwner)
     {
-        delegate.commitTransaction(identity, transactionId);
+        return delegate.openTransaction(transactionOwner);
     }
 
     @Override
-    public void sendTransactionHeartbeat(HiveIdentity identity, long transactionId)
+    public void commitTransaction(long transactionId)
     {
-        delegate.sendTransactionHeartbeat(identity, transactionId);
+        delegate.commitTransaction(transactionId);
     }
 
     @Override
-    public void acquireSharedReadLock(HiveIdentity identity, String queryId, long transactionId, List<SchemaTableName> fullTables, List<HivePartition> partitions)
+    public void abortTransaction(long transactionId)
     {
-        delegate.acquireSharedReadLock(identity, queryId, transactionId, fullTables, partitions);
+        delegate.abortTransaction(transactionId);
     }
 
     @Override
-    public String getValidWriteIds(HiveIdentity identity, List<SchemaTableName> tables, long currentTransactionId)
+    public void sendTransactionHeartbeat(long transactionId)
     {
-        return delegate.getValidWriteIds(identity, tables, currentTransactionId);
+        delegate.sendTransactionHeartbeat(transactionId);
     }
 
     @Override
-    public boolean isImpersonationEnabled()
+    public void acquireSharedReadLock(
+            AcidTransactionOwner transactionOwner,
+            String queryId,
+            long transactionId,
+            List<SchemaTableName> fullTables,
+            List<HivePartition> partitions)
     {
-        return delegate.isImpersonationEnabled();
+        delegate.acquireSharedReadLock(transactionOwner, queryId, transactionId, fullTables, partitions);
     }
 
-    private Set<HivePrivilegeInfo> loadTablePrivileges(String databaseName, String tableName, String tableOwner, Optional<HivePrincipal> principal)
+    @Override
+    public String getValidWriteIds(List<SchemaTableName> tables, long currentTransactionId)
+    {
+        return delegate.getValidWriteIds(tables, currentTransactionId);
+    }
+
+    private Set<HivePrivilegeInfo> loadTablePrivileges(String databaseName, String tableName, Optional<String> tableOwner, Optional<HivePrincipal> principal)
     {
         return delegate.listTablePrivileges(databaseName, tableName, tableOwner, principal);
     }
 
     @Override
-    public long allocateWriteId(HiveIdentity identity, String dbName, String tableName, long transactionId)
+    public long allocateWriteId(String dbName, String tableName, long transactionId)
     {
-        return delegate.allocateWriteId(identity, dbName, tableName, transactionId);
+        return delegate.allocateWriteId(dbName, tableName, transactionId);
     }
 
     @Override
-    public void acquireTableWriteLock(HiveIdentity identity, String queryId, long transactionId, String dbName, String tableName, DataOperationType operation, boolean isDynamicPartitionWrite)
+    public void acquireTableWriteLock(
+            AcidTransactionOwner transactionOwner,
+            String queryId,
+            long transactionId,
+            String dbName,
+            String tableName,
+            AcidOperation operation,
+            boolean isDynamicPartitionWrite)
     {
-        delegate.acquireTableWriteLock(identity, queryId, transactionId, dbName, tableName, operation, isDynamicPartitionWrite);
+        delegate.acquireTableWriteLock(transactionOwner, queryId, transactionId, dbName, tableName, operation, isDynamicPartitionWrite);
     }
 
     @Override
-    public void updateTableWriteId(HiveIdentity identity, String dbName, String tableName, long transactionId, long writeId, OptionalLong rowCountChange)
+    public void updateTableWriteId(String dbName, String tableName, long transactionId, long writeId, OptionalLong rowCountChange)
     {
         try {
-            delegate.updateTableWriteId(identity, dbName, tableName, transactionId, writeId, rowCountChange);
+            delegate.updateTableWriteId(dbName, tableName, transactionId, writeId, rowCountChange);
         }
         finally {
             invalidateTable(dbName, tableName);
@@ -997,11 +1050,10 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void alterPartitions(HiveIdentity identity, String dbName, String tableName, List<Partition> partitions, long writeId)
+    public void addDynamicPartitions(String dbName, String tableName, List<String> partitionNames, long transactionId, long writeId, AcidOperation operation)
     {
-        identity = updateIdentity(identity);
         try {
-            delegate.alterPartitions(identity, dbName, tableName, partitions, writeId);
+            delegate.addDynamicPartitions(dbName, tableName, partitionNames, transactionId, writeId, operation);
         }
         finally {
             invalidatePartitionCache(dbName, tableName);
@@ -1009,104 +1061,117 @@ public class CachingHiveMetastore
     }
 
     @Override
-    public void addDynamicPartitions(HiveIdentity identity, String dbName, String tableName, List<String> partitionNames, long transactionId, long writeId, AcidOperation operation)
-    {
-        identity = updateIdentity(identity);
-        try {
-            delegate.addDynamicPartitions(identity, dbName, tableName, partitionNames, transactionId, writeId, operation);
-        }
-        finally {
-            invalidatePartitionCache(dbName, tableName);
-        }
-    }
-
-    @Override
-    public void alterTransactionalTable(HiveIdentity identity, Table table, long transactionId, long writeId, PrincipalPrivileges principalPrivileges)
+    public void alterTransactionalTable(Table table, long transactionId, long writeId, PrincipalPrivileges principalPrivileges)
     {
         try {
-            delegate.alterTransactionalTable(identity, table, transactionId, writeId, principalPrivileges);
+            delegate.alterTransactionalTable(table, transactionId, writeId, principalPrivileges);
         }
         finally {
-            identity = updateIdentity(identity);
             invalidateTable(table.getDatabaseName(), table.getTableName());
         }
     }
 
-    private static CacheBuilder<Object, Object> newCacheBuilder(OptionalLong expiresAfterWriteMillis, OptionalLong refreshMillis, long maximumSize, StatsRecording statsRecording)
+    @Override
+    public boolean functionExists(String databaseName, String functionName, String signatureToken)
     {
-        CacheBuilder<Object, Object> cacheBuilder = CacheBuilder.newBuilder();
+        return delegate.functionExists(databaseName, functionName, signatureToken);
+    }
+
+    @Override
+    public Collection<LanguageFunction> getAllFunctions(String databaseName)
+    {
+        return delegate.getAllFunctions(databaseName);
+    }
+
+    @Override
+    public Collection<LanguageFunction> getFunctions(String databaseName, String functionName)
+    {
+        return delegate.getFunctions(databaseName, functionName);
+    }
+
+    @Override
+    public void createFunction(String databaseName, String functionName, LanguageFunction function)
+    {
+        delegate.createFunction(databaseName, functionName, function);
+    }
+
+    @Override
+    public void replaceFunction(String databaseName, String functionName, LanguageFunction function)
+    {
+        delegate.replaceFunction(databaseName, functionName, function);
+    }
+
+    @Override
+    public void dropFunction(String databaseName, String functionName, String signatureToken)
+    {
+        delegate.dropFunction(databaseName, functionName, signatureToken);
+    }
+
+    private static <K, V> LoadingCache<K, V> buildCache(
+            OptionalLong expiresAfterWriteMillis,
+            OptionalLong refreshMillis,
+            Optional<Executor> refreshExecutor,
+            long maximumSize,
+            StatsRecording statsRecording,
+            CacheLoader<K, V> cacheLoader)
+    {
+        EvictableCacheBuilder<Object, Object> cacheBuilder = EvictableCacheBuilder.newBuilder();
         if (expiresAfterWriteMillis.isPresent()) {
-            cacheBuilder = cacheBuilder.expireAfterWrite(expiresAfterWriteMillis.getAsLong(), MILLISECONDS);
+            cacheBuilder.expireAfterWrite(expiresAfterWriteMillis.getAsLong(), MILLISECONDS);
         }
+        checkArgument(refreshMillis.isEmpty() || refreshExecutor.isPresent(), "refreshMillis is provided but refreshExecutor is not");
         if (refreshMillis.isPresent() && (expiresAfterWriteMillis.isEmpty() || expiresAfterWriteMillis.getAsLong() > refreshMillis.getAsLong())) {
-            cacheBuilder = cacheBuilder.refreshAfterWrite(refreshMillis.getAsLong(), MILLISECONDS);
+            cacheBuilder.refreshAfterWrite(refreshMillis.getAsLong(), MILLISECONDS);
+            cacheLoader = asyncReloading(cacheLoader, refreshExecutor.orElseThrow(() -> new IllegalArgumentException("Executor not provided")));
         }
-        cacheBuilder = cacheBuilder.maximumSize(maximumSize);
+        cacheBuilder.maximumSize(maximumSize);
         if (statsRecording == StatsRecording.ENABLED) {
-            cacheBuilder = cacheBuilder.recordStats();
+            cacheBuilder.recordStats();
         }
-        return cacheBuilder;
+        cacheBuilder.shareNothingWhenDisabled();
+
+        return cacheBuilder.build(cacheLoader);
     }
 
-    private static class WithIdentity<T>
+    private static <K, V> Cache<K, AtomicReference<V>> buildBulkCache(
+            OptionalLong expiresAfterWriteMillis,
+            long maximumSize,
+            StatsRecording statsRecording)
     {
-        private final HiveIdentity identity;
-        private final T key;
-        private final int hashCode;
-
-        public WithIdentity(HiveIdentity identity, T key)
-        {
-            this.identity = requireNonNull(identity, "identity is null");
-            this.key = requireNonNull(key, "key is null");
-            this.hashCode = Objects.hash(identity, key);
+        EvictableCacheBuilder<Object, Object> cacheBuilder = EvictableCacheBuilder.newBuilder();
+        if (expiresAfterWriteMillis.isPresent()) {
+            cacheBuilder.expireAfterWrite(expiresAfterWriteMillis.getAsLong(), MILLISECONDS);
         }
+        // cannot use refreshAfterWrite since it can't use the bulk loading and causes too many requests
 
-        public HiveIdentity getIdentity()
-        {
-            return identity;
+        cacheBuilder.maximumSize(maximumSize);
+        if (statsRecording == StatsRecording.ENABLED) {
+            cacheBuilder.recordStats();
         }
+        cacheBuilder.shareNothingWhenDisabled();
 
-        public T getKey()
-        {
-            return key;
-        }
-
-        @Override
-        public boolean equals(Object o)
-        {
-            if (this == o) {
-                return true;
-            }
-            if (o == null || getClass() != o.getClass()) {
-                return false;
-            }
-            WithIdentity<?> other = (WithIdentity<?>) o;
-            return hashCode == other.hashCode &&
-                    Objects.equals(identity, other.identity) &&
-                    Objects.equals(key, other.key);
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return hashCode;
-        }
-
-        @Override
-        public String toString()
-        {
-            return toStringHelper(this)
-                    .add("identity", identity)
-                    .add("key", key)
-                    .toString();
-        }
+        return cacheBuilder.build();
     }
 
-    private HiveIdentity updateIdentity(HiveIdentity identity)
+    record UserTableKey(Optional<HivePrincipal> principal, String database, String table, Optional<String> owner)
     {
-        // remove identity if not doing impersonation
-        return delegate.isImpersonationEnabled() ? identity : HiveIdentity.none();
+        UserTableKey
+        {
+            requireNonNull(principal, "principal is null");
+            requireNonNull(database, "database is null");
+            requireNonNull(table, "table is null");
+            requireNonNull(owner, "owner is null");
+        }
+
+        public boolean matches(String databaseName, String tableName)
+        {
+            return this.database.equals(databaseName) && this.table.equals(tableName);
+        }
     }
+
+    //
+    // Stats used for non-impersonation shared caching
+    //
 
     @Managed
     @Nested
@@ -1133,21 +1198,14 @@ public class CachingHiveMetastore
     @Nested
     public CacheStatsMBean getTableNamesStats()
     {
-        return new CacheStatsMBean(tableNamesCache);
+        return new CacheStatsMBean(tablesCacheNew);
     }
 
     @Managed
     @Nested
-    public CacheStatsMBean getTableWithParameterStats()
+    public CacheStatsMBean getTableColumnStatisticsStats()
     {
-        return new CacheStatsMBean(tablesWithParameterCache);
-    }
-
-    @Managed
-    @Nested
-    public CacheStatsMBean getTableStatisticsStats()
-    {
-        return new CacheStatsMBean(tableStatisticsCache);
+        return new CacheStatsMBean(tableColumnStatisticsCache);
     }
 
     @Managed
@@ -1155,13 +1213,6 @@ public class CachingHiveMetastore
     public CacheStatsMBean getPartitionStatisticsStats()
     {
         return new CacheStatsMBean(partitionStatisticsCache);
-    }
-
-    @Managed
-    @Nested
-    public CacheStatsMBean getViewNamesStats()
-    {
-        return new CacheStatsMBean(viewNamesCache);
     }
 
     @Managed
@@ -1201,15 +1252,129 @@ public class CachingHiveMetastore
 
     @Managed
     @Nested
-    public CacheStatsMBean getGrantedPrincipalsStats()
-    {
-        return new CacheStatsMBean(grantedPrincipalsCache);
-    }
-
-    @Managed
-    @Nested
     public CacheStatsMBean getConfigValuesStats()
     {
         return new CacheStatsMBean(configValuesCache);
+    }
+
+    //
+    // Expose caches with ImpersonationCachingHiveMetastoreFactory so they can be aggregated
+    //
+    LoadingCache<String, Optional<Database>> getDatabaseCache()
+    {
+        return databaseCache;
+    }
+
+    LoadingCache<String, List<String>> getDatabaseNamesCache()
+    {
+        return databaseNamesCache;
+    }
+
+    LoadingCache<HiveTableName, Optional<Table>> getTableCache()
+    {
+        return tableCache;
+    }
+
+    public LoadingCache<String, List<TableInfo>> getTablesCacheNew()
+    {
+        return tablesCacheNew;
+    }
+
+    Cache<HiveTableName, AtomicReference<Map<String, HiveColumnStatistics>>> getTableColumnStatisticsCache()
+    {
+        return tableColumnStatisticsCache;
+    }
+
+    Cache<HivePartitionName, AtomicReference<Map<String, HiveColumnStatistics>>> getPartitionStatisticsCache()
+    {
+        return partitionStatisticsCache;
+    }
+
+    Cache<HivePartitionName, AtomicReference<Optional<Partition>>> getPartitionCache()
+    {
+        return partitionCache;
+    }
+
+    LoadingCache<PartitionFilter, Optional<List<String>>> getPartitionFilterCache()
+    {
+        return partitionFilterCache;
+    }
+
+    LoadingCache<UserTableKey, Set<HivePrivilegeInfo>> getTablePrivilegesCache()
+    {
+        return tablePrivilegesCache;
+    }
+
+    LoadingCache<String, Set<String>> getRolesCache()
+    {
+        return rolesCache;
+    }
+
+    LoadingCache<HivePrincipal, Set<RoleGrant>> getRoleGrantsCache()
+    {
+        return roleGrantsCache;
+    }
+
+    LoadingCache<String, Optional<String>> getConfigValuesCache()
+    {
+        return configValuesCache;
+    }
+
+    private record CacheFactory(
+            OptionalLong expiresAfterWriteMillis,
+            OptionalLong refreshMillis,
+            Optional<Executor> refreshExecutor,
+            long maximumSize,
+            StatsRecording statsRecording)
+    {
+        private static final CacheFactory NEVER_CACHE = new CacheFactory(OptionalLong.empty(), OptionalLong.empty(), Optional.empty(), 0, StatsRecording.DISABLED);
+
+        private CacheFactory(long maximumSize)
+        {
+            this(OptionalLong.empty(), OptionalLong.empty(), Optional.empty(), maximumSize, StatsRecording.DISABLED);
+        }
+
+        private CacheFactory
+        {
+            requireNonNull(expiresAfterWriteMillis, "expiresAfterWriteMillis is null");
+            checkArgument(expiresAfterWriteMillis.isEmpty() || expiresAfterWriteMillis.getAsLong() > 0, "expiresAfterWriteMillis must be empty or at least 1 millisecond");
+            requireNonNull(refreshMillis, "refreshMillis is null");
+            checkArgument(refreshMillis.isEmpty() || refreshMillis.getAsLong() > 0, "refreshMillis must be empty or at least 1 millisecond");
+            requireNonNull(refreshExecutor, "refreshExecutor is null");
+            requireNonNull(statsRecording, "statsRecording is null");
+        }
+
+        public <K, V> LoadingCache<K, V> buildCache(Function<K, V> loader)
+        {
+            return CachingHiveMetastore.buildCache(expiresAfterWriteMillis, refreshMillis, refreshExecutor, maximumSize, statsRecording, CacheLoader.from(loader::apply));
+        }
+
+        public <K, V> Cache<K, V> buildCache(BiFunction<K, V, V> loader)
+        {
+            CacheLoader<K, V> cacheLoader = new CacheLoader<>()
+            {
+                @Override
+                public V load(K key)
+                {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public ListenableFuture<V> reload(K key, V oldValue)
+                {
+                    requireNonNull(key);
+                    requireNonNull(oldValue);
+                    // async reloading is configured in CachingHiveMetastore.buildCache if refreshMillis is present
+                    return immediateFuture(loader.apply(key, oldValue));
+                }
+            };
+            return CachingHiveMetastore.buildCache(expiresAfterWriteMillis, refreshMillis, refreshExecutor, maximumSize, statsRecording, cacheLoader);
+        }
+
+        public <K, V> Cache<K, AtomicReference<V>> buildBulkCache()
+        {
+            // disable refresh since it can't use the bulk loading and causes too many requests
+            return CachingHiveMetastore.buildBulkCache(expiresAfterWriteMillis, maximumSize, statsRecording);
+        }
     }
 }

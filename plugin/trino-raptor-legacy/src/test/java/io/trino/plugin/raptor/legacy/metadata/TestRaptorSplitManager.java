@@ -18,7 +18,6 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.units.Duration;
 import io.trino.client.NodeVersion;
 import io.trino.metadata.InternalNode;
-import io.trino.plugin.base.CatalogName;
 import io.trino.plugin.raptor.legacy.NodeSupplier;
 import io.trino.plugin.raptor.legacy.RaptorColumnHandle;
 import io.trino.plugin.raptor.legacy.RaptorMetadata;
@@ -27,32 +26,34 @@ import io.trino.plugin.raptor.legacy.RaptorTableHandle;
 import io.trino.plugin.raptor.legacy.RaptorTransactionHandle;
 import io.trino.plugin.raptor.legacy.util.DaoSupplier;
 import io.trino.spi.TrinoException;
+import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.type.BigintType;
 import io.trino.testing.TestingNodeManager;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
-import java.io.File;
 import java.io.IOException;
 import java.net.URI;
-import java.net.URISyntaxException;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
 import static com.google.common.base.Ticker.systemTicker;
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static com.google.common.io.Files.createTempDir;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
@@ -61,16 +62,19 @@ import static io.trino.plugin.raptor.legacy.DatabaseTesting.createTestingJdbi;
 import static io.trino.plugin.raptor.legacy.metadata.DatabaseShardManager.shardIndexTable;
 import static io.trino.plugin.raptor.legacy.metadata.SchemaDaoUtil.createTablesWithRetry;
 import static io.trino.plugin.raptor.legacy.metadata.TestDatabaseShardManager.shardInfo;
-import static io.trino.spi.connector.ConnectorSplitManager.SplitSchedulingStrategy.UNGROUPED_SCHEDULING;
-import static io.trino.spi.connector.NotPartitionedPartitionHandle.NOT_PARTITIONED;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.String.format;
+import static java.nio.file.Files.createTempDirectory;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.stream.Collectors.toList;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
+import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_METHOD)
+@Execution(SAME_THREAD)
 public class TestRaptorSplitManager
 {
     private static final ConnectorTableMetadata TEST_TABLE = tableMetadataBuilder(new SchemaTableName("demo", "test_table"))
@@ -80,21 +84,21 @@ public class TestRaptorSplitManager
             .build();
 
     private Handle dummyHandle;
-    private File temporary;
+    private Path temporary;
     private RaptorMetadata metadata;
     private RaptorSplitManager raptorSplitManager;
     private ConnectorTableHandle tableHandle;
     private ShardManager shardManager;
     private long tableId;
 
-    @BeforeMethod
+    @BeforeEach
     public void setup()
             throws Exception
     {
         Jdbi dbi = createTestingJdbi();
         dummyHandle = dbi.open();
         createTablesWithRetry(dbi);
-        temporary = createTempDir();
+        temporary = createTempDirectory(null);
         AssignmentLimiter assignmentLimiter = new AssignmentLimiter(ImmutableSet::of, systemTicker(), new MetadataConfig());
         shardManager = new DatabaseShardManager(dbi, new DaoSupplier<>(dbi, ShardDao.class), ImmutableSet::of, assignmentLimiter, systemTicker(), new Duration(0, MINUTES));
         TestingNodeManager nodeManager = new TestingNodeManager();
@@ -107,7 +111,7 @@ public class TestRaptorSplitManager
         metadata = new RaptorMetadata(dbi, shardManager);
 
         metadata.createTable(SESSION, TEST_TABLE, false);
-        tableHandle = metadata.getTableHandle(SESSION, TEST_TABLE.getTable());
+        tableHandle = metadata.getTableHandle(SESSION, TEST_TABLE.getTable(), Optional.empty(), Optional.empty());
 
         List<ShardInfo> shards = ImmutableList.<ShardInfo>builder()
                 .add(shardInfo(UUID.randomUUID(), nodeName))
@@ -129,12 +133,13 @@ public class TestRaptorSplitManager
         raptorSplitManager = new RaptorSplitManager(connectorId, nodeSupplier, shardManager, false);
     }
 
-    @AfterMethod(alwaysRun = true)
+    @AfterEach
     public void teardown()
             throws IOException
     {
         dummyHandle.close();
-        deleteRecursively(temporary.toPath(), ALLOW_INSECURE);
+        dummyHandle = null;
+        deleteRecursively(temporary, ALLOW_INSECURE);
     }
 
     @Test
@@ -145,26 +150,29 @@ public class TestRaptorSplitManager
         while (!splitSource.isFinished()) {
             splitCount += getSplits(splitSource, 1000).size();
         }
-        assertEquals(splitCount, 4);
+        assertThat(splitCount).isEqualTo(4);
     }
 
-    @Test(expectedExceptions = TrinoException.class, expectedExceptionsMessageRegExp = "No host for shard .* found: \\[\\]")
+    @Test
     public void testNoHostForShard()
     {
-        deleteShardNodes();
+        assertThatThrownBy(() -> {
+            deleteShardNodes();
 
-        ConnectorSplitSource splitSource = getSplits(raptorSplitManager, tableHandle);
-        getSplits(splitSource, 1000);
+            ConnectorSplitSource splitSource = getSplits(raptorSplitManager, tableHandle);
+            getSplits(splitSource, 1000);
+        })
+                .isInstanceOf(TrinoException.class)
+                .hasMessageMatching("No host for shard .* found: \\[\\]");
     }
 
     @Test
     public void testAssignRandomNodeWhenBackupAvailable()
-            throws URISyntaxException
     {
         TestingNodeManager nodeManager = new TestingNodeManager();
         CatalogName connectorId = new CatalogName("raptor");
         NodeSupplier nodeSupplier = nodeManager::getWorkerNodes;
-        InternalNode node = new InternalNode(UUID.randomUUID().toString(), new URI("http://127.0.0.1/"), NodeVersion.UNKNOWN, false);
+        InternalNode node = new InternalNode(UUID.randomUUID().toString(), URI.create("http://127.0.0.1/"), NodeVersion.UNKNOWN, false);
         nodeManager.addNode(node);
         RaptorSplitManager raptorSplitManagerWithBackup = new RaptorSplitManager(connectorId, nodeSupplier, shardManager, true);
 
@@ -172,17 +180,21 @@ public class TestRaptorSplitManager
 
         ConnectorSplitSource partitionSplit = getSplits(raptorSplitManagerWithBackup, tableHandle);
         List<ConnectorSplit> batch = getSplits(partitionSplit, 1);
-        assertEquals(getOnlyElement(getOnlyElement(batch).getAddresses()), node.getHostAndPort());
+        assertThat(getOnlyElement(getOnlyElement(batch).getAddresses())).isEqualTo(node.getHostAndPort());
     }
 
-    @Test(expectedExceptions = TrinoException.class, expectedExceptionsMessageRegExp = "No nodes available to run query")
+    @Test
     public void testNoNodes()
     {
-        deleteShardNodes();
+        assertThatThrownBy(() -> {
+            deleteShardNodes();
 
-        RaptorSplitManager raptorSplitManagerWithBackup = new RaptorSplitManager(new CatalogName("fbraptor"), ImmutableSet::of, shardManager, true);
-        ConnectorSplitSource splitSource = getSplits(raptorSplitManagerWithBackup, tableHandle);
-        getSplits(splitSource, 1000);
+            RaptorSplitManager raptorSplitManagerWithBackup = new RaptorSplitManager(new CatalogName("fbraptor"), ImmutableSet::of, shardManager, true);
+            ConnectorSplitSource splitSource = getSplits(raptorSplitManagerWithBackup, tableHandle);
+            getSplits(splitSource, 1000);
+        })
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("No nodes available to run query");
     }
 
     private void deleteShardNodes()
@@ -194,11 +206,11 @@ public class TestRaptorSplitManager
     private static ConnectorSplitSource getSplits(RaptorSplitManager splitManager, ConnectorTableHandle table)
     {
         ConnectorTransactionHandle transaction = new RaptorTransactionHandle();
-        return splitManager.getSplits(transaction, SESSION, table, UNGROUPED_SCHEDULING, DynamicFilter.EMPTY);
+        return splitManager.getSplits(transaction, SESSION, table, DynamicFilter.EMPTY, Constraint.alwaysTrue());
     }
 
     private static List<ConnectorSplit> getSplits(ConnectorSplitSource source, int maxSize)
     {
-        return getFutureValue(source.getNextBatch(NOT_PARTITIONED, maxSize)).getSplits();
+        return getFutureValue(source.getNextBatch(maxSize)).getSplits();
     }
 }

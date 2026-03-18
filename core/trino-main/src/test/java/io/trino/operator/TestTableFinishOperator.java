@@ -18,27 +18,29 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.execution.TableExecuteContext;
+import io.trino.execution.TableExecuteContextManager;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TableFinishOperator.TableFinishOperatorFactory;
 import io.trino.operator.TableFinishOperator.TableFinisher;
-import io.trino.operator.aggregation.InternalAggregationFunction;
-import io.trino.spi.block.Block;
+import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.spi.block.LongArrayBlockBuilder;
 import io.trino.spi.connector.ConnectorOutputMetadata;
 import io.trino.spi.statistics.ColumnStatisticMetadata;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.type.Type;
-import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
-import io.trino.sql.tree.QualifiedName;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -51,28 +53,29 @@ import static io.trino.spi.statistics.ColumnStatisticType.MAX_VALUE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.sql.analyzer.TypeSignatureProvider.fromTypes;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestTableFinishOperator
 {
-    private static final InternalAggregationFunction LONG_MAX = new TestingFunctionResolution().getAggregateFunctionImplementation(QualifiedName.of("max"), fromTypes(BIGINT));
+    private static final TestingAggregationFunction LONG_MAX = new TestingFunctionResolution().getAggregateFunction("max", fromTypes(BIGINT));
 
     private ScheduledExecutorService scheduledExecutor;
 
-    @BeforeClass
+    @BeforeAll
     public void setUp()
     {
         scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
     {
         scheduledExecutor.shutdownNow();
@@ -92,6 +95,7 @@ public class TestTableFinishOperator
         Session session = testSessionBuilder()
                 .setSystemProperty("statistics_cpu_timer_enabled", "true")
                 .build();
+        TableExecuteContextManager tableExecuteContextManager = new TableExecuteContextManager();
         TableFinishOperatorFactory operatorFactory = new TableFinishOperatorFactory(
                 0,
                 new PlanNodeId("node"),
@@ -99,14 +103,15 @@ public class TestTableFinishOperator
                 new AggregationOperator.AggregationOperatorFactory(
                         1,
                         new PlanNodeId("test"),
-                        AggregationNode.Step.SINGLE,
-                        ImmutableList.of(LONG_MAX.bind(ImmutableList.of(2), Optional.empty())),
-                        true),
+                        ImmutableList.of(LONG_MAX.createAggregatorFactory(SINGLE, ImmutableList.of(2), OptionalInt.empty()))),
                 descriptor,
+                tableExecuteContextManager,
+                true,
                 session);
         DriverContext driverContext = createTaskContext(scheduledExecutor, scheduledExecutor, session)
                 .addPipelineContext(0, true, true, false)
                 .addDriverContext();
+        tableExecuteContextManager.registerTableExecuteContextForQuery(driverContext.getPipelineContext().getTaskContext().getQueryContext().getQueryId());
         TableFinishOperator operator = (TableFinishOperator) operatorFactory.createOperator(driverContext);
 
         List<Type> inputTypes = ImmutableList.of(BIGINT, VARBINARY, BIGINT);
@@ -118,36 +123,47 @@ public class TestTableFinishOperator
         operator.addInput(rowPagesBuilder(inputTypes).row(null, null, 6).build().get(0));
         operator.addInput(rowPagesBuilder(inputTypes).row(null, null, 7).build().get(0));
 
-        assertThat(driverContext.getSystemMemoryUsage()).as("systemMemoryUsage").isGreaterThan(0);
-        assertEquals(driverContext.getMemoryUsage(), 0, "memoryUsage");
+        assertThat(driverContext.getMemoryUsage()).as("memoryUsage").isGreaterThan(0);
 
-        assertTrue(operator.isBlocked().isDone(), "isBlocked should be done");
-        assertTrue(operator.needsInput(), "needsInput should be true");
+        assertThat(operator.isBlocked().isDone())
+                .describedAs("isBlocked should be done")
+                .isTrue();
+        assertThat(operator.needsInput())
+                .describedAs("needsInput should be true")
+                .isTrue();
 
         operator.finish();
-        assertFalse(operator.isFinished(), "isFinished should be false");
+        assertThat(operator.isFinished())
+                .describedAs("isFinished should be false")
+                .isFalse();
 
-        assertNull(operator.getOutput());
+        assertThat(operator.getOutput()).isNull();
         List<Type> outputTypes = ImmutableList.of(BIGINT);
         assertPageEquals(outputTypes, operator.getOutput(), rowPagesBuilder(outputTypes).row(9).build().get(0));
 
-        assertTrue(operator.isBlocked().isDone(), "isBlocked should be done");
-        assertFalse(operator.needsInput(), "needsInput should be false");
-        assertTrue(operator.isFinished(), "isFinished should be true");
+        assertThat(operator.isBlocked().isDone())
+                .describedAs("isBlocked should be done")
+                .isTrue();
+        assertThat(operator.needsInput())
+                .describedAs("needsInput should be false")
+                .isFalse();
+        assertThat(operator.isFinished())
+                .describedAs("isFinished should be true")
+                .isTrue();
 
         operator.close();
 
-        assertEquals(tableFinisher.getFragments(), ImmutableList.of(Slices.wrappedBuffer(new byte[] {1}), Slices.wrappedBuffer(new byte[] {2})));
-        assertEquals(tableFinisher.getComputedStatistics().size(), 1);
-        assertEquals(getOnlyElement(tableFinisher.getComputedStatistics()).getColumnStatistics().size(), 1);
-        Block expectedStatisticsBlock = new LongArrayBlockBuilder(null, 1)
-                .writeLong(7)
-                .closeEntry()
-                .build();
-        assertBlockEquals(BIGINT, getOnlyElement(tableFinisher.getComputedStatistics()).getColumnStatistics().get(statisticMetadata), expectedStatisticsBlock);
+        assertThat(tableFinisher.getFragments()).isEqualTo(ImmutableList.of(Slices.wrappedBuffer(new byte[] {1}), Slices.wrappedBuffer(new byte[] {2})));
+        assertThat(tableFinisher.getComputedStatistics().size()).isEqualTo(1);
+        assertThat(getOnlyElement(tableFinisher.getComputedStatistics()).getColumnStatistics().size()).isEqualTo(1);
 
-        assertEquals(driverContext.getSystemMemoryUsage(), 0, "systemMemoryUsage");
-        assertEquals(driverContext.getMemoryUsage(), 0, "memoryUsage");
+        LongArrayBlockBuilder expectedStatistics = new LongArrayBlockBuilder(null, 1);
+        BIGINT.writeLong(expectedStatistics, 7);
+        assertBlockEquals(BIGINT, getOnlyElement(tableFinisher.getComputedStatistics()).getColumnStatistics().get(statisticMetadata), expectedStatistics.build());
+
+        assertThat(driverContext.getMemoryUsage())
+                .describedAs("memoryUsage")
+                .isEqualTo(0);
     }
 
     private static class TestTableFinisher
@@ -156,14 +172,16 @@ public class TestTableFinishOperator
         private boolean finished;
         private Collection<Slice> fragments;
         private Collection<ComputedStatistics> computedStatistics;
+        private TableExecuteContext tableExecuteContext;
 
         @Override
-        public Optional<ConnectorOutputMetadata> finishTable(Collection<Slice> fragments, Collection<ComputedStatistics> computedStatistics)
+        public Optional<ConnectorOutputMetadata> finishTable(Collection<Slice> fragments, Collection<ComputedStatistics> computedStatistics, TableExecuteContext tableExecuteContext)
         {
             checkState(!finished, "already finished");
             finished = true;
             this.fragments = fragments;
             this.computedStatistics = computedStatistics;
+            this.tableExecuteContext = tableExecuteContext;
             return Optional.empty();
         }
 
@@ -175,6 +193,11 @@ public class TestTableFinishOperator
         public Collection<ComputedStatistics> getComputedStatistics()
         {
             return computedStatistics;
+        }
+
+        public TableExecuteContext getTableExecuteContext()
+        {
+            return tableExecuteContext;
         }
     }
 }

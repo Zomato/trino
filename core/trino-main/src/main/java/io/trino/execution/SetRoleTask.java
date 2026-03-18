@@ -14,6 +14,7 @@
 package io.trino.execution;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.Metadata;
@@ -25,7 +26,6 @@ import io.trino.spi.security.TrinoPrincipal;
 import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.SetRole;
-import io.trino.transaction.TransactionManager;
 
 import java.util.List;
 import java.util.Optional;
@@ -38,10 +38,21 @@ import static io.trino.spi.security.AccessDeniedException.denySetRole;
 import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static java.util.Locale.ENGLISH;
+import static java.util.Objects.requireNonNull;
 
 public class SetRoleTask
         implements DataDefinitionTask<SetRole>
 {
+    private final Metadata metadata;
+    private final AccessControl accessControl;
+
+    @Inject
+    public SetRoleTask(Metadata metadata, AccessControl accessControl)
+    {
+        this.metadata = requireNonNull(metadata, "metadata is null");
+        this.accessControl = requireNonNull(accessControl, "accessControl is null");
+    }
+
     @Override
     public String getName()
     {
@@ -51,9 +62,6 @@ public class SetRoleTask
     @Override
     public ListenableFuture<Void> execute(
             SetRole statement,
-            TransactionManager transactionManager,
-            Metadata metadata,
-            AccessControl accessControl,
             QueryStateMachine stateMachine,
             List<Expression> parameters,
             WarningCollector warningCollector)
@@ -82,14 +90,10 @@ public class SetRoleTask
 
     private static SelectedRole.Type toSelectedRoleType(SetRole.Type statementRoleType)
     {
-        switch (statementRoleType) {
-            case ROLE:
-                return SelectedRole.Type.ROLE;
-            case ALL:
-                return SelectedRole.Type.ALL;
-            case NONE:
-                return SelectedRole.Type.NONE;
-        }
-        throw new IllegalArgumentException("Unsupported type: " + statementRoleType);
+        return switch (statementRoleType) {
+            case ROLE -> SelectedRole.Type.ROLE;
+            case ALL -> SelectedRole.Type.ALL;
+            case NONE -> SelectedRole.Type.NONE;
+        };
     }
 }

@@ -17,6 +17,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import com.google.inject.Inject;
+import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.log.Logger;
 import io.airlift.stats.CounterStat;
 import io.airlift.units.Duration;
@@ -32,13 +35,10 @@ import io.trino.spi.resourcegroups.ResourceGroup;
 import io.trino.spi.resourcegroups.ResourceGroupId;
 import io.trino.spi.resourcegroups.SelectionContext;
 import io.trino.spi.resourcegroups.SelectionCriteria;
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
-
-import javax.annotation.PostConstruct;
-import javax.annotation.PreDestroy;
-import javax.annotation.concurrent.GuardedBy;
-import javax.inject.Inject;
 
 import java.util.AbstractMap;
 import java.util.ArrayList;
@@ -71,6 +71,8 @@ public class DbResourceGroupConfigurationManager
         extends AbstractResourceConfigurationManager
 {
     private static final Logger log = Logger.get(DbResourceGroupConfigurationManager.class);
+
+    private final Optional<LifeCycleManager> lifeCycleManager;
     private final ResourceGroupsDao dao;
     private final ConcurrentMap<ResourceGroupId, ResourceGroup> groups = new ConcurrentHashMap<>();
     @GuardedBy("this")
@@ -84,19 +86,55 @@ public class DbResourceGroupConfigurationManager
     private final AtomicLong lastRefresh = new AtomicLong();
     private final String environment;
     private final Duration maxRefreshInterval;
+    private final Duration refreshInterval;
     private final boolean exactMatchSelectorEnabled;
 
     private final CounterStat refreshFailures = new CounterStat();
 
     @Inject
-    public DbResourceGroupConfigurationManager(ClusterMemoryPoolManager memoryPoolManager, DbResourceGroupConfig config, ResourceGroupsDao dao, @ForEnvironment String environment)
+    public DbResourceGroupConfigurationManager(
+            LifeCycleManager lifeCycleManager,
+            ClusterMemoryPoolManager memoryPoolManager,
+            DbResourceGroupConfig config,
+            ResourceGroupsDao dao,
+            @ForEnvironment String environment)
+    {
+        this(
+                Optional.of(lifeCycleManager),
+                memoryPoolManager,
+                config,
+                dao,
+                environment);
+    }
+
+    @VisibleForTesting
+    DbResourceGroupConfigurationManager(
+            ClusterMemoryPoolManager memoryPoolManager,
+            DbResourceGroupConfig config,
+            ResourceGroupsDao dao,
+            String environment)
+    {
+        this(
+                Optional.empty(),
+                memoryPoolManager,
+                config,
+                dao,
+                environment);
+    }
+
+    private DbResourceGroupConfigurationManager(
+            Optional<LifeCycleManager> lifeCycleManager,
+            ClusterMemoryPoolManager memoryPoolManager,
+            DbResourceGroupConfig config,
+            ResourceGroupsDao dao,
+            String environment)
     {
         super(memoryPoolManager);
-        requireNonNull(memoryPoolManager, "memoryPoolManager is null");
-        requireNonNull(config, "config is null");
+        this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
         requireNonNull(dao, "daoProvider is null");
         this.environment = requireNonNull(environment, "environment is null");
         this.maxRefreshInterval = config.getMaxRefreshInterval();
+        this.refreshInterval = config.getRefreshInterval();
         this.exactMatchSelectorEnabled = config.getExactMatchSelectorEnabled();
         this.dao = dao;
         load();
@@ -131,7 +169,7 @@ public class DbResourceGroupConfigurationManager
     public void start()
     {
         if (started.compareAndSet(false, true)) {
-            configExecutor.scheduleWithFixedDelay(this::load, 1, 1, TimeUnit.SECONDS);
+            configExecutor.scheduleWithFixedDelay(this::load, 1000, refreshInterval.toMillis(), TimeUnit.MILLISECONDS);
         }
     }
 
@@ -181,7 +219,7 @@ public class DbResourceGroupConfigurationManager
     {
         List<ResourceGroupGlobalProperties> globalProperties = dao.getResourceGroupGlobalProperties();
         checkState(globalProperties.size() <= 1, "There is more than one cpu_quota_period");
-        return (!globalProperties.isEmpty()) ? globalProperties.get(0).getCpuQuotaPeriod() : Optional.empty();
+        return !globalProperties.isEmpty() ? globalProperties.get(0).getCpuQuotaPeriod() : Optional.empty();
     }
 
     @VisibleForTesting
@@ -313,7 +351,7 @@ public class DbResourceGroupConfigurationManager
                 .map(selectorRecord ->
                         new SelectorSpec(
                                 selectorRecord.getUserRegex(),
-                                Optional.empty(),
+                                selectorRecord.getUserGroupRegex(),
                                 selectorRecord.getSourceRegex(),
                                 selectorRecord.getQueryType(),
                                 selectorRecord.getClientTags(),
@@ -379,5 +417,11 @@ public class DbResourceGroupConfigurationManager
     public CounterStat getRefreshFailures()
     {
         return refreshFailures;
+    }
+
+    @Override
+    public void shutdown()
+    {
+        lifeCycleManager.ifPresent(LifeCycleManager::stop);
     }
 }

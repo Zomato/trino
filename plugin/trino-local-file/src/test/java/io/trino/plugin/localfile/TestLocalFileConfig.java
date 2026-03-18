@@ -14,7 +14,7 @@
 package io.trino.plugin.localfile;
 
 import com.google.common.collect.ImmutableMap;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -41,10 +41,10 @@ public class TestLocalFileConfig
     {
         Path httpRequestLogFile = Files.createTempFile(null, null);
 
-        Map<String, String> properties = new ImmutableMap.Builder<String, String>()
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("trino-logs.http-request-log.location", httpRequestLogFile.toString())
                 .put("trino-logs.http-request-log.pattern", "bar")
-                .build();
+                .buildOrThrow();
 
         LocalFileConfig expected = new LocalFileConfig()
                 .setHttpRequestLogLocation(httpRequestLogFile.toString())

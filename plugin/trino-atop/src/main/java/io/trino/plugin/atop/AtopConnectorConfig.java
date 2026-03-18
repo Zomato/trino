@@ -18,9 +18,8 @@ import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.validation.FileExists;
 import io.airlift.units.Duration;
 import io.airlift.units.MinDuration;
-
-import javax.validation.constraints.Min;
-import javax.validation.constraints.NotNull;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
 
 import java.time.ZoneId;
 
@@ -30,13 +29,13 @@ public class AtopConnectorConfig
 {
     public enum AtopSecurity
     {
-        NONE,
+        ALLOW_ALL,
         FILE,
     }
 
     private String executablePath = "atop";
     private String timeZone = ZoneId.systemDefault().getId();
-    private AtopSecurity security = AtopSecurity.NONE;
+    private AtopSecurity security = AtopSecurity.ALLOW_ALL;
     private Duration readTimeout = new Duration(5, MINUTES);
     private int concurrentReadersPerNode = 1;
     private int maxHistoryDays = 30;

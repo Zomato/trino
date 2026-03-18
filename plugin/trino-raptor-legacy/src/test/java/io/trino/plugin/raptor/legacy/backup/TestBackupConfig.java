@@ -15,7 +15,7 @@ package io.trino.plugin.raptor.legacy.backup;
 
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
@@ -40,12 +40,12 @@ public class TestBackupConfig
     @Test
     public void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = new ImmutableMap.Builder<String, String>()
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("backup.provider", "file")
                 .put("backup.timeout", "42s")
                 .put("backup.timeout-threads", "13")
                 .put("backup.threads", "3")
-                .build();
+                .buildOrThrow();
 
         BackupConfig expected = new BackupConfig()
                 .setProvider("file")

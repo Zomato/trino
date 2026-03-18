@@ -13,14 +13,20 @@
  */
 package io.trino.spi.eventlistener;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import io.trino.spi.Unstable;
 
 import java.net.URI;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
+/**
+ * This class is JSON serializable for convenience and serialization compatibility is not guaranteed across versions.
+ */
 public class QueryMetadata
 {
     private final String queryId;
@@ -37,8 +43,40 @@ public class QueryMetadata
     private final List<RoutineInfo> routines;
 
     private final Optional<String> plan;
+    private final Optional<String> jsonPlan;
 
-    private final Optional<String> payload;
+    private final Supplier<Optional<String>> payloadProvider;
+
+    @JsonCreator
+    @Unstable
+    public QueryMetadata(
+            String queryId,
+            Optional<String> transactionId,
+            String query,
+            Optional<String> updateType,
+            Optional<String> preparedQuery,
+            String queryState,
+            List<TableInfo> tables,
+            List<RoutineInfo> routines,
+            URI uri,
+            Optional<String> plan,
+            Optional<String> jsonPlan,
+            Optional<String> payload)
+    {
+        this(
+                queryId,
+                transactionId,
+                query,
+                updateType,
+                preparedQuery,
+                queryState,
+                tables,
+                routines,
+                uri,
+                plan,
+                jsonPlan,
+                () -> payload);
+    }
 
     public QueryMetadata(
             String queryId,
@@ -51,7 +89,8 @@ public class QueryMetadata
             List<RoutineInfo> routines,
             URI uri,
             Optional<String> plan,
-            Optional<String> payload)
+            Optional<String> jsonPlan,
+            Supplier<Optional<String>> payloadProvider)
     {
         this.queryId = requireNonNull(queryId, "queryId is null");
         this.transactionId = requireNonNull(transactionId, "transactionId is null");
@@ -63,7 +102,8 @@ public class QueryMetadata
         this.routines = requireNonNull(routines, "routines is null");
         this.uri = requireNonNull(uri, "uri is null");
         this.plan = requireNonNull(plan, "plan is null");
-        this.payload = requireNonNull(payload, "payload is null");
+        this.jsonPlan = requireNonNull(jsonPlan, "jsonPlan is null");
+        this.payloadProvider = requireNonNull(payloadProvider, "payloadProvider is null");
     }
 
     @JsonProperty
@@ -127,8 +167,14 @@ public class QueryMetadata
     }
 
     @JsonProperty
+    public Optional<String> getJsonPlan()
+    {
+        return jsonPlan;
+    }
+
+    @JsonProperty
     public Optional<String> getPayload()
     {
-        return payload;
+        return payloadProvider.get();
     }
 }

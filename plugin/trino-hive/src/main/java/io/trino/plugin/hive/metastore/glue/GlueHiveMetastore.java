@@ -13,143 +13,134 @@
  */
 package io.trino.plugin.hive.metastore.glue;
 
-import com.amazonaws.AmazonServiceException;
-import com.amazonaws.ClientConfiguration;
-import com.amazonaws.auth.AWSCredentialsProvider;
-import com.amazonaws.auth.AWSStaticCredentialsProvider;
-import com.amazonaws.auth.BasicAWSCredentials;
-import com.amazonaws.auth.DefaultAWSCredentialsProviderChain;
-import com.amazonaws.auth.STSAssumeRoleSessionCredentialsProvider;
-import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration;
-import com.amazonaws.handlers.RequestHandler2;
-import com.amazonaws.metrics.RequestMetricCollector;
-import com.amazonaws.services.glue.AWSGlueAsync;
-import com.amazonaws.services.glue.AWSGlueAsyncClientBuilder;
-import com.amazonaws.services.glue.model.AlreadyExistsException;
-import com.amazonaws.services.glue.model.BatchCreatePartitionRequest;
-import com.amazonaws.services.glue.model.BatchCreatePartitionResult;
-import com.amazonaws.services.glue.model.BatchGetPartitionRequest;
-import com.amazonaws.services.glue.model.BatchGetPartitionResult;
-import com.amazonaws.services.glue.model.BatchUpdatePartitionRequest;
-import com.amazonaws.services.glue.model.BatchUpdatePartitionRequestEntry;
-import com.amazonaws.services.glue.model.BatchUpdatePartitionResult;
-import com.amazonaws.services.glue.model.CreateDatabaseRequest;
-import com.amazonaws.services.glue.model.CreateTableRequest;
-import com.amazonaws.services.glue.model.DatabaseInput;
-import com.amazonaws.services.glue.model.DeleteDatabaseRequest;
-import com.amazonaws.services.glue.model.DeletePartitionRequest;
-import com.amazonaws.services.glue.model.DeleteTableRequest;
-import com.amazonaws.services.glue.model.EntityNotFoundException;
-import com.amazonaws.services.glue.model.ErrorDetail;
-import com.amazonaws.services.glue.model.GetDatabaseRequest;
-import com.amazonaws.services.glue.model.GetDatabaseResult;
-import com.amazonaws.services.glue.model.GetDatabasesRequest;
-import com.amazonaws.services.glue.model.GetDatabasesResult;
-import com.amazonaws.services.glue.model.GetPartitionRequest;
-import com.amazonaws.services.glue.model.GetPartitionResult;
-import com.amazonaws.services.glue.model.GetPartitionsRequest;
-import com.amazonaws.services.glue.model.GetPartitionsResult;
-import com.amazonaws.services.glue.model.GetTableRequest;
-import com.amazonaws.services.glue.model.GetTableResult;
-import com.amazonaws.services.glue.model.GetTablesRequest;
-import com.amazonaws.services.glue.model.GetTablesResult;
-import com.amazonaws.services.glue.model.PartitionError;
-import com.amazonaws.services.glue.model.PartitionInput;
-import com.amazonaws.services.glue.model.PartitionValueList;
-import com.amazonaws.services.glue.model.Segment;
-import com.amazonaws.services.glue.model.TableInput;
-import com.amazonaws.services.glue.model.UpdateDatabaseRequest;
-import com.amazonaws.services.glue.model.UpdatePartitionRequest;
-import com.amazonaws.services.glue.model.UpdateTableRequest;
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
-import io.airlift.concurrent.MoreFutures;
+import com.google.inject.Inject;
 import io.airlift.log.Logger;
-import io.trino.plugin.hive.HdfsEnvironment;
-import io.trino.plugin.hive.HdfsEnvironment.HdfsContext;
-import io.trino.plugin.hive.HiveConfig;
-import io.trino.plugin.hive.HiveType;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.metastore.Column;
+import io.trino.metastore.Database;
+import io.trino.metastore.HiveBasicStatistics;
+import io.trino.metastore.HiveColumnStatistics;
+import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.HivePrincipal;
+import io.trino.metastore.HivePrivilegeInfo;
+import io.trino.metastore.HiveType;
+import io.trino.metastore.Partition;
+import io.trino.metastore.PartitionStatistics;
+import io.trino.metastore.PartitionWithStatistics;
+import io.trino.metastore.PrincipalPrivileges;
+import io.trino.metastore.StatisticsUpdateMode;
+import io.trino.metastore.Table;
+import io.trino.metastore.TableInfo;
+import io.trino.plugin.hive.HivePartitionManager;
 import io.trino.plugin.hive.PartitionNotFoundException;
-import io.trino.plugin.hive.PartitionStatistics;
 import io.trino.plugin.hive.SchemaAlreadyExistsException;
 import io.trino.plugin.hive.TableAlreadyExistsException;
-import io.trino.plugin.hive.acid.AcidTransaction;
-import io.trino.plugin.hive.authentication.HiveIdentity;
-import io.trino.plugin.hive.metastore.Column;
-import io.trino.plugin.hive.metastore.Database;
-import io.trino.plugin.hive.metastore.HiveColumnStatistics;
-import io.trino.plugin.hive.metastore.HiveMetastore;
-import io.trino.plugin.hive.metastore.HivePrincipal;
-import io.trino.plugin.hive.metastore.HivePrivilegeInfo;
-import io.trino.plugin.hive.metastore.Partition;
-import io.trino.plugin.hive.metastore.PartitionWithStatistics;
-import io.trino.plugin.hive.metastore.PrincipalPrivileges;
-import io.trino.plugin.hive.metastore.Table;
-import io.trino.plugin.hive.metastore.glue.converter.GlueInputConverter;
-import io.trino.plugin.hive.metastore.glue.converter.GlueToTrinoConverter;
-import io.trino.plugin.hive.metastore.glue.converter.GlueToTrinoConverter.GluePartitionConverter;
-import io.trino.plugin.hive.util.HiveUtil;
-import io.trino.plugin.hive.util.HiveWriteUtils;
 import io.trino.spi.TrinoException;
-import io.trino.spi.connector.ColumnNotFoundException;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.function.LanguageFunction;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.RoleGrant;
-import io.trino.spi.statistics.ColumnStatisticType;
-import io.trino.spi.type.Type;
-import org.apache.hadoop.fs.Path;
+import jakarta.annotation.Nullable;
+import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Flatten;
 import org.weakref.jmx.Managed;
+import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.services.glue.GlueClient;
+import software.amazon.awssdk.services.glue.model.AccessDeniedException;
+import software.amazon.awssdk.services.glue.model.AlreadyExistsException;
+import software.amazon.awssdk.services.glue.model.BatchGetPartitionResponse;
+import software.amazon.awssdk.services.glue.model.BatchUpdatePartitionRequestEntry;
+import software.amazon.awssdk.services.glue.model.ColumnStatistics;
+import software.amazon.awssdk.services.glue.model.CreateTableRequest;
+import software.amazon.awssdk.services.glue.model.DatabaseInput;
+import software.amazon.awssdk.services.glue.model.DeleteTableRequest;
+import software.amazon.awssdk.services.glue.model.EntityNotFoundException;
+import software.amazon.awssdk.services.glue.model.GetDatabaseResponse;
+import software.amazon.awssdk.services.glue.model.GetDatabasesResponse;
+import software.amazon.awssdk.services.glue.model.GetPartitionResponse;
+import software.amazon.awssdk.services.glue.model.GetPartitionsResponse;
+import software.amazon.awssdk.services.glue.model.GetTableResponse;
+import software.amazon.awssdk.services.glue.model.GetTablesResponse;
+import software.amazon.awssdk.services.glue.model.GetUserDefinedFunctionsResponse;
+import software.amazon.awssdk.services.glue.model.PartitionInput;
+import software.amazon.awssdk.services.glue.model.PartitionValueList;
+import software.amazon.awssdk.services.glue.model.Segment;
+import software.amazon.awssdk.services.glue.model.TableInput;
+import software.amazon.awssdk.services.glue.model.UserDefinedFunctionInput;
 
-import javax.annotation.Nullable;
-import javax.inject.Inject;
-
+import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.CompletionService;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.Executor;
-import java.util.concurrent.ExecutorCompletionService;
-import java.util.concurrent.Future;
-import java.util.function.Function;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Strings.isNullOrEmpty;
-import static com.google.common.collect.Comparators.lexicographical;
+import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.opentelemetry.context.Context.taskWrapping;
+import static io.trino.metastore.Table.TABLE_COMMENT;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_FILESYSTEM_ERROR;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_METASTORE_ERROR;
-import static io.trino.plugin.hive.aws.AwsCurrentRegionHolder.getCurrentRegionFromEC2Metadata;
+import static io.trino.plugin.hive.HiveMetadata.TRINO_QUERY_ID_NAME;
+import static io.trino.plugin.hive.TableType.MANAGED_TABLE;
+import static io.trino.plugin.hive.metastore.MetastoreUtil.getHiveBasicStatistics;
 import static io.trino.plugin.hive.metastore.MetastoreUtil.makePartitionName;
-import static io.trino.plugin.hive.metastore.MetastoreUtil.verifyCanDropColumn;
-import static io.trino.plugin.hive.metastore.glue.converter.GlueInputConverter.convertPartition;
-import static io.trino.plugin.hive.metastore.glue.converter.GlueToTrinoConverter.mappedCopy;
-import static io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil.getHiveBasicStatistics;
-import static io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil.updateStatisticsParameters;
-import static io.trino.plugin.hive.util.HiveUtil.toPartitionValues;
+import static io.trino.plugin.hive.metastore.MetastoreUtil.metastoreFunctionName;
+import static io.trino.plugin.hive.metastore.MetastoreUtil.toPartitionName;
+import static io.trino.plugin.hive.metastore.MetastoreUtil.updateStatisticsParameters;
+import static io.trino.plugin.hive.metastore.glue.ExecutorUtil.processWithAdditionalThreads;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.fromGlueStatistics;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.toGlueColumnStatistics;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.toGlueDatabaseInput;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.toGlueFunctionInput;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.toGluePartitionInput;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.toGlueTableInput;
+import static io.trino.plugin.hive.util.HiveUtil.escapeSchemaName;
+import static io.trino.plugin.hive.util.HiveUtil.isDeltaLakeTable;
+import static io.trino.plugin.hive.util.HiveUtil.isHudiTable;
+import static io.trino.plugin.hive.util.HiveUtil.isIcebergTable;
 import static io.trino.spi.StandardErrorCode.ALREADY_EXISTS;
+import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.security.PrincipalType.USER;
-import static java.lang.String.format;
-import static java.util.Comparator.comparing;
+import static java.util.Map.entry;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.function.Predicate.not;
 import static java.util.function.UnaryOperator.identity;
+import static java.util.stream.Collectors.toCollection;
 import static java.util.stream.Collectors.toMap;
-import static org.apache.hadoop.hive.metastore.TableType.MANAGED_TABLE;
-import static org.apache.hadoop.hive.metastore.TableType.VIRTUAL_VIEW;
 
 public class GlueHiveMetastore
         implements HiveMetastore
@@ -157,108 +148,80 @@ public class GlueHiveMetastore
     private static final Logger log = Logger.get(GlueHiveMetastore.class);
 
     private static final String PUBLIC_ROLE_NAME = "public";
-    private static final String DEFAULT_METASTORE_USER = "presto";
-    private static final int BATCH_GET_PARTITION_MAX_PAGE_SIZE = 1000;
-    private static final int BATCH_CREATE_PARTITION_MAX_PAGE_SIZE = 100;
-    private static final int BATCH_UPDATE_PARTITION_MAX_PAGE_SIZE = 100;
-    private static final int AWS_GLUE_GET_PARTITIONS_MAX_RESULTS = 1000;
-    private static final Comparator<Partition> PARTITION_COMPARATOR =
-            comparing(Partition::getValues, lexicographical(String.CASE_INSENSITIVE_ORDER));
+    private static final String DEFAULT_METASTORE_USER = "trino";
 
-    private final HdfsEnvironment hdfsEnvironment;
-    private final HdfsContext hdfsContext;
-    private final AWSGlueAsync glueClient;
+    // Read limit for AWS Glue API GetColumnStatisticsForPartition
+    // https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-partitions.html#aws-glue-api-catalog-partitions-GetColumnStatisticsForPartition
+    private static final int GLUE_COLUMN_READ_STAT_PAGE_SIZE = 100;
+
+    // Write limit for AWS Glue API UpdateColumnStatisticsForPartition
+    // https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-partitions.html#aws-glue-api-catalog-partitions-UpdateColumnStatisticsForPartition
+    private static final int GLUE_COLUMN_WRITE_STAT_PAGE_SIZE = 25;
+
+    private static final int BATCH_GET_PARTITION_MAX_PAGE_SIZE = 1000;
+    private static final int AWS_GLUE_GET_PARTITIONS_MAX_RESULTS = 1000;
+    private static final int BATCH_UPDATE_PARTITION_MAX_PAGE_SIZE = 100;
+    private static final int AWS_GLUE_GET_FUNCTIONS_MAX_RESULTS = 100;
+
+    private static final AtomicInteger poolCounter = new AtomicInteger();
+
+    private final GlueClient glueClient;
+    private final GlueContext glueContext;
+    private final GlueCache glueCache;
+    private final TrinoFileSystem fileSystem;
     private final Optional<String> defaultDir;
-    private final String catalogId;
     private final int partitionSegments;
-    private final Executor partitionsReadExecutor;
-    private final GlueMetastoreStats stats = new GlueMetastoreStats();
-    private final GlueColumnStatisticsProvider columnStatisticsProvider;
     private final boolean assumeCanonicalPartitionKeys;
-    private final Predicate<com.amazonaws.services.glue.model.Table> tableFilter;
+    private final GlueMetastoreStats stats = new GlueMetastoreStats();
+    private final Predicate<software.amazon.awssdk.services.glue.model.Table> tableVisibilityFilter;
+    private final ExecutorService executor;
 
     @Inject
     public GlueHiveMetastore(
-            HdfsEnvironment hdfsEnvironment,
-            GlueHiveMetastoreConfig glueConfig,
-            HiveConfig hiveConfig,
-            @ForGlueHiveMetastore Executor partitionsReadExecutor,
-            GlueColumnStatisticsProviderFactory columnStatisticsProviderFactory,
-            @ForGlueHiveMetastore Optional<RequestHandler2> requestHandler,
-            @ForGlueHiveMetastore Predicate<com.amazonaws.services.glue.model.Table> tableFilter)
+            GlueClient glueClient,
+            GlueContext glueContext,
+            GlueCache glueCache,
+            TrinoFileSystemFactory fileSystemFactory,
+            GlueHiveMetastoreConfig config,
+            Set<TableKind> visibleTableKinds)
     {
-        requireNonNull(glueConfig, "glueConfig is null");
-        this.hdfsEnvironment = requireNonNull(hdfsEnvironment, "hdfsEnvironment is null");
-        this.hdfsContext = new HdfsContext(ConnectorIdentity.ofUser(DEFAULT_METASTORE_USER));
-        this.glueClient = createAsyncGlueClient(glueConfig, requestHandler, stats.newRequestMetricsCollector());
-        this.defaultDir = glueConfig.getDefaultWarehouseDir();
-        this.catalogId = glueConfig.getCatalogId().orElse(null);
-        this.partitionSegments = glueConfig.getPartitionSegments();
-        this.partitionsReadExecutor = requireNonNull(partitionsReadExecutor, "partitionsReadExecutor is null");
-        this.assumeCanonicalPartitionKeys = glueConfig.isAssumeCanonicalPartitionKeys();
-        this.tableFilter = requireNonNull(tableFilter, "tableFilter is null");
-        this.columnStatisticsProvider = columnStatisticsProviderFactory.createGlueColumnStatisticsProvider(glueClient, stats);
+        this(
+                glueClient,
+                glueContext,
+                glueCache,
+                fileSystemFactory.create(ConnectorIdentity.ofUser(DEFAULT_METASTORE_USER)),
+                config.getDefaultWarehouseDir(),
+                config.getPartitionSegments(),
+                config.isAssumeCanonicalPartitionKeys(),
+                visibleTableKinds,
+                newFixedThreadPool(config.getThreads(), daemonThreadsNamed("glue-%s-%%s".formatted(poolCounter.getAndIncrement()))));
     }
 
-    private static AWSGlueAsync createAsyncGlueClient(GlueHiveMetastoreConfig config, Optional<RequestHandler2> requestHandler, RequestMetricCollector metricsCollector)
+    private GlueHiveMetastore(
+            GlueClient glueClient,
+            GlueContext glueContext,
+            GlueCache glueCache, TrinoFileSystem fileSystem,
+            Optional<String> defaultDir,
+            int partitionSegments,
+            boolean assumeCanonicalPartitionKeys,
+            Set<TableKind> visibleTableKinds,
+            ExecutorService executor)
     {
-        ClientConfiguration clientConfig = new ClientConfiguration()
-                .withMaxConnections(config.getMaxGlueConnections())
-                .withMaxErrorRetry(config.getMaxGlueErrorRetries());
-        AWSGlueAsyncClientBuilder asyncGlueClientBuilder = AWSGlueAsyncClientBuilder.standard()
-                .withMetricsCollector(metricsCollector)
-                .withClientConfiguration(clientConfig);
-
-        requestHandler.ifPresent(asyncGlueClientBuilder::setRequestHandlers);
-
-        if (config.getGlueEndpointUrl().isPresent()) {
-            checkArgument(config.getGlueRegion().isPresent(), "Glue region must be set when Glue endpoint URL is set");
-            asyncGlueClientBuilder.setEndpointConfiguration(new EndpointConfiguration(
-                    config.getGlueEndpointUrl().get(),
-                    config.getGlueRegion().get()));
-        }
-        else if (config.getGlueRegion().isPresent()) {
-            asyncGlueClientBuilder.setRegion(config.getGlueRegion().get());
-        }
-        else if (config.getPinGlueClientToCurrentRegion()) {
-            asyncGlueClientBuilder.setRegion(getCurrentRegionFromEC2Metadata().getName());
-        }
-
-        asyncGlueClientBuilder.setCredentials(getAwsCredentialsProvider(config));
-
-        return asyncGlueClientBuilder.build();
+        this.glueClient = requireNonNull(glueClient, "glueClient is null");
+        this.glueContext = requireNonNull(glueContext, "glueContext is null");
+        this.glueCache = glueCache;
+        this.fileSystem = requireNonNull(fileSystem, "fileSystem is null");
+        this.defaultDir = requireNonNull(defaultDir, "defaultDir is null");
+        this.partitionSegments = partitionSegments;
+        this.assumeCanonicalPartitionKeys = assumeCanonicalPartitionKeys;
+        this.tableVisibilityFilter = createTablePredicate(visibleTableKinds);
+        this.executor = taskWrapping(requireNonNull(executor, "executor is null"));
     }
 
-    private static AWSCredentialsProvider getAwsCredentialsProvider(GlueHiveMetastoreConfig config)
+    @PreDestroy
+    public void shutdown()
     {
-        if (config.getAwsAccessKey().isPresent() && config.getAwsSecretKey().isPresent()) {
-            return new AWSStaticCredentialsProvider(
-                    new BasicAWSCredentials(config.getAwsAccessKey().get(), config.getAwsSecretKey().get()));
-        }
-        if (config.getIamRole().isPresent()) {
-            return new STSAssumeRoleSessionCredentialsProvider
-                    .Builder(config.getIamRole().get(), "trino-session")
-                    .withExternalId(config.getExternalId().orElse(null))
-                    .build();
-        }
-        if (config.getAwsCredentialsProvider().isPresent()) {
-            return getCustomAWSCredentialsProvider(config.getAwsCredentialsProvider().get());
-        }
-        return DefaultAWSCredentialsProviderChain.getInstance();
-    }
-
-    private static AWSCredentialsProvider getCustomAWSCredentialsProvider(String providerClass)
-    {
-        try {
-            Object instance = Class.forName(providerClass).getConstructor().newInstance();
-            if (!(instance instanceof AWSCredentialsProvider)) {
-                throw new RuntimeException("Invalid credentials provider class: " + instance.getClass().getName());
-            }
-            return (AWSCredentialsProvider) instance;
-        }
-        catch (ReflectiveOperationException e) {
-            throw new RuntimeException(format("Error creating an instance of %s", providerClass), e);
-        }
+        executor.shutdownNow();
     }
 
     @Managed
@@ -268,781 +231,1269 @@ public class GlueHiveMetastore
         return stats;
     }
 
-    @Override
-    public Optional<Database> getDatabase(String databaseName)
+    @Managed
+    @Flatten
+    public GlueCache getGlueCache()
     {
-        try {
-            GetDatabaseResult result = stats.getGetDatabase().call(() ->
-                    glueClient.getDatabase(new GetDatabaseRequest().withCatalogId(catalogId).withName(databaseName)));
-            return Optional.of(GlueToTrinoConverter.convertDatabase(result.getDatabase()));
-        }
-        catch (EntityNotFoundException e) {
-            return Optional.empty();
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
+        return glueCache;
     }
 
     @Override
     public List<String> getAllDatabases()
     {
+        return glueCache.getDatabaseNames(this::getDatabasesInternal);
+    }
+
+    private List<String> getDatabasesInternal(Consumer<Database> cacheDatabase)
+    {
         try {
-            return stats.getGetAllDatabases().call(() -> {
-                List<String> databaseNames = new ArrayList<>();
-                String nextToken = null;
-
-                do {
-                    GetDatabasesResult result = glueClient.getDatabases(new GetDatabasesRequest().withCatalogId(catalogId).withNextToken(nextToken));
-                    nextToken = result.getNextToken();
-                    result.getDatabaseList().forEach(database -> databaseNames.add(database.getName()));
-                }
-                while (nextToken != null);
-
-                return databaseNames;
-            });
+            return stats.getGetDatabases().call(() -> glueClient.getDatabasesPaginator(glueContext::configureClient).stream()
+                    .map(GetDatabasesResponse::databaseList)
+                    .flatMap(List::stream)
+                    .map(GlueConverter::fromGlueDatabase)
+                    .peek(cacheDatabase)
+                    .map(Database::getDatabaseName)
+                    .toList());
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
     }
 
     @Override
-    public Optional<Table> getTable(HiveIdentity identity, String databaseName, String tableName)
+    public Optional<Database> getDatabase(String databaseName)
+    {
+        return glueCache.getDatabase(databaseName, () -> getDatabaseInternal(databaseName));
+    }
+
+    private Optional<Database> getDatabaseInternal(String databaseName)
     {
         try {
-            GetTableResult result = stats.getGetTable().call(() ->
-                    glueClient.getTable(new GetTableRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withName(tableName)));
-            return Optional.of(GlueToTrinoConverter.convertTable(result.getTable(), databaseName));
+            GetDatabaseResponse response = stats.getGetDatabase().call(() -> glueClient.getDatabase(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .name(databaseName)));
+            return Optional.of(GlueConverter.fromGlueDatabase(response.database()));
         }
         catch (EntityNotFoundException e) {
             return Optional.empty();
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
     }
 
     @Override
-    public Set<ColumnStatisticType> getSupportedColumnStatistics(Type type)
-    {
-        return columnStatisticsProvider.getSupportedColumnStatistics(type);
-    }
-
-    private Table getExistingTable(HiveIdentity identity, String databaseName, String tableName)
-    {
-        return getTable(identity, databaseName, tableName)
-                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
-    }
-
-    @Override
-    public PartitionStatistics getTableStatistics(HiveIdentity identity, Table table)
-    {
-        return new PartitionStatistics(getHiveBasicStatistics(table.getParameters()), columnStatisticsProvider.getTableColumnStatistics(table));
-    }
-
-    @Override
-    public Map<String, PartitionStatistics> getPartitionStatistics(HiveIdentity identity, Table table, List<Partition> partitions)
-    {
-        return columnStatisticsProvider.getPartitionColumnStatistics(partitions).entrySet().stream()
-                .collect(toImmutableMap(
-                        entry -> makePartitionName(table, entry.getKey()),
-                        entry -> new PartitionStatistics(getHiveBasicStatistics(entry.getKey().getParameters()), entry.getValue())));
-    }
-
-    @Override
-    public void updateTableStatistics(HiveIdentity identity, String databaseName, String tableName, AcidTransaction transaction, Function<PartitionStatistics, PartitionStatistics> update)
-    {
-        Table table = getExistingTable(identity, databaseName, tableName);
-        if (transaction.isAcidTransactionRunning()) {
-            table = Table.builder(table).setWriteId(OptionalLong.of(transaction.getWriteId())).build();
-        }
-        PartitionStatistics currentStatistics = getTableStatistics(identity, table);
-        PartitionStatistics updatedStatistics = update.apply(currentStatistics);
-
-        try {
-            TableInput tableInput = GlueInputConverter.convertTable(table);
-            final Map<String, String> statisticsParameters = updateStatisticsParameters(table.getParameters(), updatedStatistics.getBasicStatistics());
-            tableInput.setParameters(statisticsParameters);
-            table = Table.builder(table).setParameters(statisticsParameters).build();
-            glueClient.updateTable(new UpdateTableRequest()
-                    .withCatalogId(catalogId)
-                    .withDatabaseName(databaseName)
-                    .withTableInput(tableInput));
-            columnStatisticsProvider.updateTableColumnStatistics(table, updatedStatistics.getColumnStatistics());
-        }
-        catch (EntityNotFoundException e) {
-            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public void updatePartitionStatistics(HiveIdentity identity, Table table, Map<String, Function<PartitionStatistics, PartitionStatistics>> updates)
-    {
-        Iterables.partition(updates.entrySet(), BATCH_CREATE_PARTITION_MAX_PAGE_SIZE).forEach(partitionUpdates ->
-                updatePartitionStatisticsBatch(table, partitionUpdates.stream().collect(toImmutableMap(Entry::getKey, Entry::getValue))));
-    }
-
-    private void updatePartitionStatisticsBatch(Table table, Map<String, Function<PartitionStatistics, PartitionStatistics>> updates)
-    {
-        ImmutableList.Builder<BatchUpdatePartitionRequestEntry> partitionUpdateRequests = ImmutableList.builder();
-        ImmutableSet.Builder<GlueColumnStatisticsProvider.PartitionStatisticsUpdate> columnStatisticsUpdates = ImmutableSet.builder();
-
-        Map<List<String>, String> partitionValuesToName = updates.keySet().stream()
-                .collect(toImmutableMap(HiveUtil::toPartitionValues, identity()));
-
-        List<Partition> partitions = batchGetPartition(table, ImmutableList.copyOf(updates.keySet()));
-        Map<Partition, Map<String, HiveColumnStatistics>> statisticsPerPartition = columnStatisticsProvider.getPartitionColumnStatistics(partitions);
-
-        statisticsPerPartition.forEach((partition, columnStatistics) -> {
-            Function<PartitionStatistics, PartitionStatistics> update = updates.get(partitionValuesToName.get(partition.getValues()));
-
-            PartitionStatistics currentStatistics = new PartitionStatistics(getHiveBasicStatistics(partition.getParameters()), columnStatistics);
-            PartitionStatistics updatedStatistics = update.apply(currentStatistics);
-
-            Map<String, String> updatedStatisticsParameters = updateStatisticsParameters(partition.getParameters(), updatedStatistics.getBasicStatistics());
-
-            partition = Partition.builder(partition).setParameters(updatedStatisticsParameters).build();
-            Map<String, HiveColumnStatistics> updatedColumnStatistics = updatedStatistics.getColumnStatistics();
-
-            PartitionInput partitionInput = GlueInputConverter.convertPartition(partition);
-            partitionInput.setParameters(partition.getParameters());
-
-            partitionUpdateRequests.add(new BatchUpdatePartitionRequestEntry()
-                    .withPartitionValueList(partition.getValues())
-                    .withPartitionInput(partitionInput));
-            columnStatisticsUpdates.add(new GlueColumnStatisticsProvider.PartitionStatisticsUpdate(partition, updatedColumnStatistics));
-        });
-
-        List<List<BatchUpdatePartitionRequestEntry>> partitionUpdateRequestsPartitioned = Lists.partition(partitionUpdateRequests.build(), BATCH_UPDATE_PARTITION_MAX_PAGE_SIZE);
-        List<Future<BatchUpdatePartitionResult>> partitionUpdateRequestsFutures = new ArrayList<>();
-        partitionUpdateRequestsPartitioned.forEach(partitionUpdateRequestsPartition -> {
-            // Update basic statistics
-            partitionUpdateRequestsFutures.add(glueClient.batchUpdatePartitionAsync(new BatchUpdatePartitionRequest()
-                    .withCatalogId(catalogId)
-                    .withDatabaseName(table.getDatabaseName())
-                    .withTableName(table.getTableName())
-                    .withEntries(partitionUpdateRequestsPartition)));
-        });
-
-        try {
-            // Update column statistics
-            columnStatisticsProvider.updatePartitionStatistics(columnStatisticsUpdates.build());
-            // Don't block on the batch update call until the column statistics have finished updating
-            partitionUpdateRequestsFutures.forEach(MoreFutures::getFutureValue);
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public List<String> getAllTables(String databaseName)
-    {
-        try {
-            return stats.getGetAllTables().call(() -> {
-                List<String> tableNames = new ArrayList<>();
-                String nextToken = null;
-
-                do {
-                    GetTablesResult result = glueClient.getTables(new GetTablesRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withNextToken(nextToken));
-                    result.getTableList().stream()
-                            .filter(tableFilter)
-                            .map(com.amazonaws.services.glue.model.Table::getName)
-                            .forEach(tableNames::add);
-                    nextToken = result.getNextToken();
-                }
-                while (nextToken != null);
-
-                return tableNames;
-            });
-        }
-        catch (EntityNotFoundException e) {
-            // database does not exist
-            return ImmutableList.of();
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public synchronized List<String> getTablesWithParameter(String databaseName, String parameterKey, String parameterValue)
-    {
-        // TODO
-        throw new UnsupportedOperationException("getTablesWithParameter for GlueHiveMetastore is not implemented");
-    }
-
-    @Override
-    public List<String> getAllViews(String databaseName)
-    {
-        try {
-            return stats.getGetAllViews().call(() -> {
-                List<String> views = new ArrayList<>();
-                String nextToken = null;
-
-                do {
-                    GetTablesResult result = glueClient.getTables(new GetTablesRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withNextToken(nextToken));
-                    result.getTableList().stream()
-                            .filter(table -> VIRTUAL_VIEW.name().equals(table.getTableType()))
-                            .forEach(table -> views.add(table.getName()));
-                    nextToken = result.getNextToken();
-                }
-                while (nextToken != null);
-
-                return views;
-            });
-        }
-        catch (EntityNotFoundException e) {
-            // database does not exist
-            return ImmutableList.of();
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public void createDatabase(HiveIdentity identity, Database database)
+    public void createDatabase(Database database)
     {
         if (database.getLocation().isEmpty() && defaultDir.isPresent()) {
-            String databaseLocation = new Path(defaultDir.get(), database.getDatabaseName()).toString();
+            Location location = Location.of(defaultDir.get())
+                    .appendPath(escapeSchemaName(database.getDatabaseName()));
             database = Database.builder(database)
-                    .setLocation(Optional.of(databaseLocation))
+                    .setLocation(Optional.of(location.toString()))
                     .build();
         }
 
         try {
-            DatabaseInput databaseInput = GlueInputConverter.convertDatabase(database);
-            stats.getCreateDatabase().call(() ->
-                    glueClient.createDatabase(new CreateDatabaseRequest().withCatalogId(catalogId).withDatabaseInput(databaseInput)));
+            DatabaseInput databaseInput = toGlueDatabaseInput(database);
+            stats.getCreateDatabase().call(() -> glueClient.createDatabase(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseInput(databaseInput)));
         }
         catch (AlreadyExistsException e) {
-            throw new SchemaAlreadyExistsException(database.getDatabaseName());
+            // Do not throw SchemaAlreadyExistsException if this query has already created the database.
+            // This may happen when an actually successful metastore create call is retried
+            // because of a timeout on our side.
+            String expectedQueryId = database.getParameters().get(TRINO_QUERY_ID_NAME);
+            if (expectedQueryId != null) {
+                String existingQueryId = getDatabase(database.getDatabaseName())
+                        .map(Database::getParameters)
+                        .map(parameters -> parameters.get(TRINO_QUERY_ID_NAME))
+                        .orElse(null);
+                if (expectedQueryId.equals(existingQueryId)) {
+                    return;
+                }
+            }
+            throw new SchemaAlreadyExistsException(database.getDatabaseName(), e);
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateDatabase(database.getDatabaseName());
+            glueCache.invalidateDatabaseNames();
         }
 
         if (database.getLocation().isPresent()) {
-            HiveWriteUtils.createDirectory(hdfsContext, hdfsEnvironment, new Path(database.getLocation().get()));
+            Location location = Location.of(database.getLocation().get());
+            try {
+                fileSystem.createDirectory(location);
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_FILESYSTEM_ERROR, "Failed to create directory: " + location, e);
+            }
         }
     }
 
     @Override
-    public void dropDatabase(HiveIdentity identity, String databaseName)
+    public void dropDatabase(String databaseName, boolean deleteData)
     {
+        Optional<Location> location = Optional.empty();
+        if (deleteData) {
+            location = getDatabase(databaseName)
+                    .orElseThrow(() -> new SchemaNotFoundException(databaseName))
+                    .getLocation()
+                    .map(Location::of);
+        }
+
         try {
-            stats.getDropDatabase().call(() ->
-                    glueClient.deleteDatabase(new DeleteDatabaseRequest().withCatalogId(catalogId).withName(databaseName)));
+            stats.getDeleteDatabase().call(() -> glueClient.deleteDatabase(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .name(databaseName)));
         }
         catch (EntityNotFoundException e) {
-            throw new SchemaNotFoundException(databaseName);
+            throw new SchemaNotFoundException(databaseName, e);
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
+        finally {
+            glueCache.invalidateDatabase(databaseName);
+            glueCache.invalidateDatabaseNames();
+        }
+
+        location.ifPresent(this::deleteDir);
     }
 
     @Override
-    public void renameDatabase(HiveIdentity identity, String databaseName, String newDatabaseName)
+    public void renameDatabase(String databaseName, String newDatabaseName)
     {
         try {
-            Database database = getDatabase(databaseName).orElseThrow(() -> new SchemaNotFoundException(databaseName));
-            DatabaseInput renamedDatabase = GlueInputConverter.convertDatabase(database).withName(newDatabaseName);
-            stats.getRenameDatabase().call(() ->
-                    glueClient.updateDatabase(new UpdateDatabaseRequest()
-                            .withCatalogId(catalogId)
-                            .withName(databaseName)
-                            .withDatabaseInput(renamedDatabase)));
+            var database = stats.getGetDatabase().call(() -> glueClient.getDatabase(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .name(databaseName)).database());
+            DatabaseInput renamedDatabase = DatabaseInput.builder()
+                    .name(newDatabaseName)
+                    .parameters(database.parameters())
+                    .description(database.description())
+                    .locationUri(database.locationUri())
+                    .build();
+            stats.getUpdateDatabase().call(() -> glueClient.updateDatabase(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .name(databaseName).databaseInput(renamedDatabase)));
         }
-        catch (AmazonServiceException e) {
+        catch (EntityNotFoundException e) {
+            throw new SchemaNotFoundException(databaseName, e);
+        }
+        catch (AlreadyExistsException e) {
+            throw new SchemaAlreadyExistsException(newDatabaseName, e);
+        }
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateDatabase(databaseName);
+            glueCache.invalidateDatabase(newDatabaseName);
+            glueCache.invalidateDatabaseNames();
         }
     }
 
     @Override
-    public void setDatabaseOwner(HiveIdentity identity, String databaseName, HivePrincipal principal)
+    public void setDatabaseOwner(String databaseName, HivePrincipal principal)
     {
         throw new TrinoException(NOT_SUPPORTED, "setting the database owner is not supported by Glue");
     }
 
     @Override
-    public void createTable(HiveIdentity identity, Table table, PrincipalPrivileges principalPrivileges)
+    public List<TableInfo> getTables(String databaseName)
+    {
+        return glueCache.getTables(databaseName, cacheTable -> getTablesInternal(cacheTable, databaseName));
+    }
+
+    private List<TableInfo> getTablesInternal(Consumer<Table> cacheTable, String databaseName)
     {
         try {
-            TableInput input = GlueInputConverter.convertTable(table);
-            stats.getCreateTable().call(() ->
-                    glueClient.createTable(new CreateTableRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(table.getDatabaseName())
-                            .withTableInput(input)));
+            return stats.getGetTables()
+                    .call(() -> glueClient.getTablesPaginator(builder -> builder
+                                    .applyMutation(glueContext::configureClient)
+                                    .databaseName(databaseName)).stream()
+                            .map(GetTablesResponse::tableList)
+                            .flatMap(List::stream))
+                    .filter(tableVisibilityFilter)
+                    .map(glueTable -> GlueConverter.fromGlueTable(glueTable, databaseName))
+                    .peek(cacheTable)
+                    .map(table -> new TableInfo(
+                            new SchemaTableName(databaseName, table.getTableName()),
+                            TableInfo.ExtendedRelationType.fromTableTypeAndComment(table.getTableType(), table.getParameters().get(TABLE_COMMENT))))
+                    .toList();
         }
-        catch (AlreadyExistsException e) {
-            throw new TableAlreadyExistsException(new SchemaTableName(table.getDatabaseName(), table.getTableName()));
+        catch (EntityNotFoundException _) {
+            // Database might have been deleted concurrently.
+            return ImmutableList.of();
         }
-        catch (EntityNotFoundException e) {
-            throw new SchemaNotFoundException(table.getDatabaseName());
-        }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
     }
 
     @Override
-    public void dropTable(HiveIdentity identity, String databaseName, String tableName, boolean deleteData)
+    public Optional<Table> getTable(String databaseName, String tableName)
     {
-        Table table = getExistingTable(identity, databaseName, tableName);
-
-        try {
-            stats.getDropTable().call(() ->
-                    glueClient.deleteTable(new DeleteTableRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withName(tableName)));
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-
-        String tableLocation = table.getStorage().getLocation();
-        if (deleteData && isManagedTable(table) && !isNullOrEmpty(tableLocation)) {
-            deleteDir(hdfsContext, hdfsEnvironment, new Path(tableLocation), true);
-        }
+        return glueCache.getTable(databaseName, tableName, () -> getTableInternal(databaseName, tableName));
     }
 
-    private static boolean isManagedTable(Table table)
-    {
-        return table.getTableType().equals(MANAGED_TABLE.name());
-    }
-
-    private static void deleteDir(HdfsContext context, HdfsEnvironment hdfsEnvironment, Path path, boolean recursive)
+    private Optional<Table> getTableInternal(String databaseName, String tableName)
     {
         try {
-            hdfsEnvironment.getFileSystem(context, path).delete(path, recursive);
-        }
-        catch (Exception e) {
-            // don't fail if unable to delete path
-            log.warn(e, "Failed to delete path: " + path.toString());
-        }
-    }
-
-    @Override
-    public void replaceTable(HiveIdentity identity, String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges)
-    {
-        try {
-            TableInput newTableInput = GlueInputConverter.convertTable(newTable);
-            stats.getReplaceTable().call(() ->
-                    glueClient.updateTable(new UpdateTableRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withTableInput(newTableInput)));
-        }
-        catch (EntityNotFoundException e) {
-            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public void renameTable(HiveIdentity identity, String databaseName, String tableName, String newDatabaseName, String newTableName)
-    {
-        throw new TrinoException(NOT_SUPPORTED, "Table rename is not yet supported by Glue service");
-    }
-
-    @Override
-    public void commentTable(HiveIdentity identity, String databaseName, String tableName, Optional<String> comment)
-    {
-        throw new TrinoException(NOT_SUPPORTED, "Table comment is not yet supported by Glue service");
-    }
-
-    @Override
-    public void setTableOwner(HiveIdentity identity, String databaseName, String tableName, HivePrincipal principal)
-    {
-        // TODO Add role support https://github.com/trinodb/trino/issues/5706
-        if (principal.getType() != USER) {
-            throw new TrinoException(NOT_SUPPORTED, "Setting table owner type as a role is not supported");
-        }
-
-        try {
-            Table table = getExistingTable(identity, databaseName, tableName);
-            TableInput newTableInput = GlueInputConverter.convertTable(table);
-            newTableInput.setOwner(principal.getName());
-
-            stats.getReplaceTable().call(() ->
-                    glueClient.updateTable(new UpdateTableRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withTableInput(newTableInput)));
-        }
-        catch (EntityNotFoundException e) {
-            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public void commentColumn(HiveIdentity identity, String databaseName, String tableName, String columnName, Optional<String> comment)
-    {
-        throw new TrinoException(NOT_SUPPORTED, "Column comment is not yet supported by Glue service");
-    }
-
-    @Override
-    public void addColumn(HiveIdentity identity, String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
-    {
-        Table oldTable = getExistingTable(identity, databaseName, tableName);
-        Table newTable = Table.builder(oldTable)
-                .addDataColumn(new Column(columnName, columnType, Optional.ofNullable(columnComment)))
-                .build();
-        replaceTable(identity, databaseName, tableName, newTable, null);
-    }
-
-    @Override
-    public void renameColumn(HiveIdentity identity, String databaseName, String tableName, String oldColumnName, String newColumnName)
-    {
-        Table oldTable = getExistingTable(identity, databaseName, tableName);
-        if (oldTable.getPartitionColumns().stream().anyMatch(c -> c.getName().equals(oldColumnName))) {
-            throw new TrinoException(NOT_SUPPORTED, "Renaming partition columns is not supported");
-        }
-
-        ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
-        for (Column column : oldTable.getDataColumns()) {
-            if (column.getName().equals(oldColumnName)) {
-                newDataColumns.add(new Column(newColumnName, column.getType(), column.getComment()));
-            }
-            else {
-                newDataColumns.add(column);
-            }
-        }
-
-        Table newTable = Table.builder(oldTable)
-                .setDataColumns(newDataColumns.build())
-                .build();
-        replaceTable(identity, databaseName, tableName, newTable, null);
-    }
-
-    @Override
-    public void dropColumn(HiveIdentity identity, String databaseName, String tableName, String columnName)
-    {
-        verifyCanDropColumn(this, identity, databaseName, tableName, columnName);
-        Table oldTable = getExistingTable(identity, databaseName, tableName);
-
-        if (oldTable.getColumn(columnName).isEmpty()) {
-            SchemaTableName name = new SchemaTableName(databaseName, tableName);
-            throw new ColumnNotFoundException(name, columnName);
-        }
-
-        ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
-        oldTable.getDataColumns().stream()
-                .filter(fieldSchema -> !fieldSchema.getName().equals(columnName))
-                .forEach(newDataColumns::add);
-
-        Table newTable = Table.builder(oldTable)
-                .setDataColumns(newDataColumns.build())
-                .build();
-        replaceTable(identity, databaseName, tableName, newTable, null);
-    }
-
-    @Override
-    public Optional<Partition> getPartition(HiveIdentity identity, Table table, List<String> partitionValues)
-    {
-        try {
-            GetPartitionResult result = stats.getGetPartition().call(() ->
-                    glueClient.getPartition(new GetPartitionRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(table.getDatabaseName())
-                            .withTableName(table.getTableName())
-                            .withPartitionValues(partitionValues)));
-            return Optional.of(new GluePartitionConverter(table).apply(result.getPartition()));
+            GetTableResponse result = stats.getGetTable().call(() -> glueClient.getTable(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .name(tableName)));
+            return Optional.of(GlueConverter.fromGlueTable(result.table(), databaseName));
         }
         catch (EntityNotFoundException e) {
             return Optional.empty();
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
     }
 
     @Override
-    public Optional<List<String>> getPartitionNamesByFilter(
-            HiveIdentity identity,
+    public void createTable(Table table, PrincipalPrivileges principalPrivileges)
+    {
+        try {
+            TableInput input = toGlueTableInput(table);
+            stats.getCreateTable().call(() -> glueClient.createTable(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(table.getDatabaseName())
+                    .tableInput(input)));
+        }
+        catch (AlreadyExistsException e) {
+            // Do not throw TableAlreadyExistsException if this query has already created the table.
+            // This may happen when an actually successful metastore create call is retried
+            // because of a timeout on our side.
+            String expectedQueryId = table.getParameters().get(TRINO_QUERY_ID_NAME);
+            if (expectedQueryId != null) {
+                String existingQueryId = getTable(table.getDatabaseName(), table.getTableName())
+                        .map(Table::getParameters)
+                        .map(parameters -> parameters.get(TRINO_QUERY_ID_NAME))
+                        .orElse(null);
+                if (expectedQueryId.equals(existingQueryId)) {
+                    return;
+                }
+            }
+            throw new TableAlreadyExistsException(new SchemaTableName(table.getDatabaseName(), table.getTableName()), e);
+        }
+        catch (EntityNotFoundException e) {
+            throw new SchemaNotFoundException(table.getDatabaseName(), e);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateTable(table.getDatabaseName(), table.getTableName(), true);
+            glueCache.invalidateTables(table.getDatabaseName());
+        }
+    }
+
+    @Override
+    public void dropTable(String databaseName, String tableName, boolean deleteData)
+    {
+        Optional<Location> deleteLocation = Optional.empty();
+        if (deleteData) {
+            Table table = getTable(databaseName, tableName)
+                    .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+            if (table.getTableType().equals(MANAGED_TABLE.name())) {
+                deleteLocation = table.getStorage()
+                        .getOptionalLocation()
+                        .filter(not(String::isEmpty))
+                        .map(Location::of);
+            }
+        }
+
+        DeleteTableRequest deleteTableRequest = DeleteTableRequest.builder()
+                .applyMutation(glueContext::configureClient)
+                .databaseName(databaseName)
+                .name(tableName)
+                .build();
+        try {
+            stats.getDeleteTable().call(() -> glueClient.deleteTable(deleteTableRequest));
+        }
+        catch (EntityNotFoundException e) {
+            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateTable(databaseName, tableName, true);
+            glueCache.invalidateTables(databaseName);
+        }
+
+        deleteLocation.ifPresent(this::deleteDir);
+    }
+
+    private void deleteDir(Location path)
+    {
+        try {
+            fileSystem.deleteDirectory(path);
+        }
+        catch (Exception e) {
+            // don't fail if unable to delete path
+            log.warn(e, "Failed to delete path: %s", path);
+        }
+    }
+
+    @Override
+    public void replaceTable(String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges)
+    {
+        if (!tableName.equals(newTable.getTableName()) || !databaseName.equals(newTable.getDatabaseName())) {
+            throw new TrinoException(NOT_SUPPORTED, "Table rename is not yet supported by Glue service");
+        }
+
+        updateTable(databaseName, tableName, _ -> newTable);
+    }
+
+    private void updateTable(String databaseName, String tableName, UnaryOperator<Table> modifier)
+    {
+        Table existingTable = getTable(databaseName, tableName)
+                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+        Table newTable = modifier.apply(existingTable);
+        if (!existingTable.getDatabaseName().equals(newTable.getDatabaseName()) || !existingTable.getTableName().equals(newTable.getTableName())) {
+            throw new TrinoException(NOT_SUPPORTED, "Update cannot be used to change rename a table");
+        }
+        if (existingTable.getParameters().getOrDefault("table_type", "").equalsIgnoreCase("iceberg") && !Objects.equals(
+                existingTable.getParameters().get("metadata_location"),
+                newTable.getParameters().get("previous_metadata_location"))) {
+            throw new TrinoException(NOT_SUPPORTED, "Cannot update Iceberg table: supplied previous location does not match current location");
+        }
+        try {
+            stats.getUpdateTable().call(() -> glueClient.updateTable(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .tableInput(toGlueTableInput(newTable))));
+        }
+        catch (EntityNotFoundException e) {
+            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateTable(databaseName, tableName, false);
+        }
+    }
+
+    @Override
+    public void renameTable(String databaseName, String tableName, String newDatabaseName, String newTableName)
+    {
+        // read the existing table
+        software.amazon.awssdk.services.glue.model.Table table;
+        try {
+            table = stats.getGetTable().call(() -> glueClient.getTable(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .name(tableName))
+                    .table());
+        }
+        catch (EntityNotFoundException e) {
+            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+
+        // create a new table with the same data as the old table
+        try {
+            CreateTableRequest createTableRequest = CreateTableRequest.builder()
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(newDatabaseName)
+                    .tableInput(asTableInputBuilder(table)
+                            .name(newTableName)
+                            .build())
+                    .build();
+            stats.getCreateTable().call(() -> glueClient.createTable(createTableRequest));
+        }
+        catch (AlreadyExistsException e) {
+            throw new TableAlreadyExistsException(new SchemaTableName(databaseName, tableName));
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+
+        // drop the old table
+        try {
+            dropTable(databaseName, tableName, false);
+        }
+        catch (RuntimeException e) {
+            // if the drop failed, try to clean up the new table
+            try {
+                dropTable(databaseName, tableName, false);
+            }
+            catch (RuntimeException cleanupException) {
+                if (!cleanupException.equals(e)) {
+                    e.addSuppressed(cleanupException);
+                }
+            }
+            throw e;
+        }
+        finally {
+            glueCache.invalidateTable(databaseName, tableName, true);
+            glueCache.invalidateTable(newDatabaseName, newTableName, true);
+            glueCache.invalidateTables(databaseName);
+            if (!databaseName.equals(newDatabaseName)) {
+                glueCache.invalidateTables(newDatabaseName);
+            }
+        }
+    }
+
+    public static TableInput.Builder asTableInputBuilder(software.amazon.awssdk.services.glue.model.Table table)
+    {
+        return TableInput.builder()
+                .name(table.name())
+                .description(table.description())
+                .owner(table.owner())
+                .lastAccessTime(table.lastAccessTime())
+                .lastAnalyzedTime(table.lastAnalyzedTime())
+                .retention(table.retention())
+                .storageDescriptor(table.storageDescriptor())
+                .partitionKeys(table.partitionKeys())
+                .viewOriginalText(table.viewOriginalText())
+                .viewExpandedText(table.viewExpandedText())
+                .tableType(table.tableType())
+                .targetTable(table.targetTable())
+                .parameters(table.parameters());
+    }
+
+    @Override
+    public void commentTable(String databaseName, String tableName, Optional<String> comment)
+    {
+        updateTable(databaseName, tableName, table -> table.withComment(comment));
+    }
+
+    @Override
+    public void setTableOwner(String databaseName, String tableName, HivePrincipal principal)
+    {
+        updateTable(databaseName, tableName, table -> table.withOwner(principal));
+    }
+
+    @Override
+    public Map<String, HiveColumnStatistics> getTableColumnStatistics(String databaseName, String tableName, Set<String> columnNames)
+    {
+        return glueCache.getTableColumnStatistics(
+                databaseName,
+                tableName,
+                columnNames,
+                missingColumnNames -> getTableColumnStatisticsInternal(databaseName, tableName, missingColumnNames));
+    }
+
+    private Map<String, HiveColumnStatistics> getTableColumnStatisticsInternal(String databaseName, String tableName, Set<String> columnNames)
+    {
+        var columnStatsTasks = Lists.partition(ImmutableList.copyOf(columnNames), GLUE_COLUMN_READ_STAT_PAGE_SIZE).stream()
+                .map(partialColumns -> (Callable<List<ColumnStatistics>>) () -> stats.getGetColumnStatisticsForTable().call(() -> glueClient.getColumnStatisticsForTable(builder -> builder
+                                .applyMutation(glueContext::configureClient)
+                                .databaseName(databaseName)
+                                .tableName(tableName)
+                                .columnNames(partialColumns))
+                        .columnStatisticsList()))
+                .collect(toImmutableList());
+
+        try {
+            return fromGlueStatistics(runParallel(columnStatsTasks));
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed fetching column statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+    }
+
+    @Override
+    public void updateTableStatistics(String databaseName, String tableName, OptionalLong acidWriteId, StatisticsUpdateMode mode, PartitionStatistics statisticsUpdate)
+    {
+        verify(acidWriteId.isEmpty(), "Glue metastore does not support Hive Acid tables");
+
+        // adding zero rows does not change stats
+        if (mode == StatisticsUpdateMode.MERGE_INCREMENTAL && statisticsUpdate.basicStatistics().getRowCount().equals(OptionalLong.of(0))) {
+            return;
+        }
+
+        // existing column statistics are required, for the columns being updated when in merge incremental mode
+        // this is fetched before the basic statistics are updated, to avoid reloading in the case of retries updating basic statistics
+        Map<String, HiveColumnStatistics> existingColumnStatistics;
+        if (mode == StatisticsUpdateMode.MERGE_INCREMENTAL) {
+            existingColumnStatistics = getTableColumnStatistics(databaseName, tableName, statisticsUpdate.columnStatistics().keySet());
+        }
+        else {
+            existingColumnStatistics = ImmutableMap.of();
+        }
+
+        // first update the basic statistics on the table, which requires a read-modify-write cycle
+        BasicTableStatisticsResult result;
+        try {
+            result = updateBasicTableStatistics(databaseName, tableName, mode, statisticsUpdate, existingColumnStatistics);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateTable(databaseName, tableName, true);
+        }
+
+        List<Callable<Void>> tasks = new ArrayList<>();
+        Lists.partition(toGlueColumnStatistics(result.updateColumnStatistics()), GLUE_COLUMN_WRITE_STAT_PAGE_SIZE).stream()
+                .map(chunk -> (Callable<Void>) () -> {
+                    stats.getUpdateColumnStatisticsForTable().call(() -> glueClient.updateColumnStatisticsForTable(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .tableName(tableName)
+                            .columnStatisticsList(chunk)));
+                    return null;
+                })
+                .forEach(tasks::add);
+
+        result.removeColumnStatistics().stream()
+                .map(columnName -> (Callable<Void>) () -> {
+                    stats.getDeleteColumnStatisticsForTable().call(() -> glueClient.deleteColumnStatisticsForTable(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .tableName(tableName)
+                            .columnName(columnName)));
+                    return null;
+                })
+                .forEach(tasks::add);
+        try {
+            runParallel(tasks);
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed updating column statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+        finally {
+            glueCache.invalidateTableColumnStatistics(databaseName, tableName);
+        }
+    }
+
+    private BasicTableStatisticsResult updateBasicTableStatistics(
             String databaseName,
             String tableName,
-            List<String> columnNames,
-            TupleDomain<String> partitionKeysFilter)
+            StatisticsUpdateMode mode,
+            PartitionStatistics statisticsUpdate,
+            Map<String, HiveColumnStatistics> existingColumnStatistics)
+    {
+        Table table = getTable(databaseName, tableName)
+                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+
+        PartitionStatistics existingTableStats = new PartitionStatistics(getHiveBasicStatistics(table.getParameters()), existingColumnStatistics);
+        PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(existingTableStats, statisticsUpdate);
+
+        stats.getUpdateTable().call(() -> glueClient.updateTable(builder -> builder
+                .applyMutation(glueContext::configureClient)
+                .databaseName(databaseName)
+                .tableInput(toGlueTableInput(table.withParameters(updateStatisticsParameters(table.getParameters(), updatedStatistics.basicStatistics()))))));
+
+        Map<String, Column> columns = Stream.concat(table.getDataColumns().stream(), table.getPartitionColumns().stream())
+                .collect(toImmutableMap(Column::getName, identity()));
+
+        Map<Column, HiveColumnStatistics> updateColumnStatistics = columns.values().stream()
+                .filter(column -> updatedStatistics.columnStatistics().containsKey(column.getName()))
+                .collect(toImmutableMap(identity(), column -> updatedStatistics.columnStatistics().get(column.getName())));
+
+        Set<String> removeColumnStatistics = switch (mode) {
+            case OVERWRITE_SOME_COLUMNS -> ImmutableSet.of();
+            case OVERWRITE_ALL, MERGE_INCREMENTAL -> columns.entrySet().stream()
+                    // all columns not being updated are removed
+                    .filter(entry -> !updateColumnStatistics.containsKey(entry.getValue()))
+                    .map(Entry::getKey)
+                    .collect(Collectors.toSet());
+            case UNDO_MERGE_INCREMENTAL, CLEAR_ALL -> columns.keySet();
+        };
+
+        return new BasicTableStatisticsResult(updateColumnStatistics, removeColumnStatistics);
+    }
+
+    private record BasicTableStatisticsResult(Map<Column, HiveColumnStatistics> updateColumnStatistics, Set<String> removeColumnStatistics) {}
+
+    @Override
+    public void addColumn(String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
+    {
+        Column newColumn = new Column(columnName, columnType, Optional.ofNullable(columnComment), ImmutableMap.of());
+        updateTable(databaseName, tableName, table -> table.withAddColumn(newColumn));
+    }
+
+    @Override
+    public void renameColumn(String databaseName, String tableName, String oldColumnName, String newColumnName)
+    {
+        updateTable(databaseName, tableName, table -> table.withRenameColumn(oldColumnName, newColumnName));
+    }
+
+    @Override
+    public void dropColumn(String databaseName, String tableName, String columnName)
+            throws EntityNotFoundException
+    {
+        updateTable(databaseName, tableName, table -> table.withDropColumn(columnName));
+    }
+
+    @Override
+    public void commentColumn(String databaseName, String tableName, String columnName, Optional<String> comment)
+            throws EntityNotFoundException
+    {
+        updateTable(databaseName, tableName, table -> table.withColumnComment(columnName, comment));
+    }
+
+    @Override
+    public Optional<List<String>> getPartitionNamesByFilter(String databaseName, String tableName, List<String> columnNames, TupleDomain<String> partitionKeysFilter)
     {
         if (partitionKeysFilter.isNone()) {
             return Optional.of(ImmutableList.of());
         }
-        Table table = getExistingTable(identity, databaseName, tableName);
-        String expression = GlueExpressionUtil.buildGlueExpression(columnNames, partitionKeysFilter, assumeCanonicalPartitionKeys);
-        List<Partition> partitions = getPartitions(table, expression);
-        return Optional.of(buildPartitionNames(table.getPartitionColumns(), partitions));
+        String glueFilterExpression = GlueExpressionUtil.buildGlueExpression(columnNames, partitionKeysFilter, assumeCanonicalPartitionKeys);
+        Set<PartitionName> partitionNames = glueCache.getPartitionNames(
+                databaseName,
+                tableName,
+                glueFilterExpression,
+                cachePartition -> getPartitionNames(cachePartition, databaseName, tableName, glueFilterExpression));
+
+        return Optional.of(partitionNames.stream()
+                .map(PartitionName::partitionValues)
+                .map(partitionValues -> toPartitionName(columnNames, partitionValues))
+                .collect(toImmutableList()));
     }
 
-    private List<Partition> getPartitions(Table table, String expression)
+    private Set<PartitionName> getPartitionNames(Consumer<Partition> cachePartition, String databaseName, String tableName, String glueExpression)
+            throws EntityNotFoundException
     {
         if (partitionSegments == 1) {
-            return getPartitions(table, expression, null);
+            return getPartitionNames(cachePartition, databaseName, tableName, glueExpression, null);
         }
-
-        // Do parallel partition fetch.
-        CompletionService<List<Partition>> completionService = new ExecutorCompletionService<>(partitionsReadExecutor);
-        for (int i = 0; i < partitionSegments; i++) {
-            Segment segment = new Segment().withSegmentNumber(i).withTotalSegments(partitionSegments);
-            completionService.submit(() -> getPartitions(table, expression, segment));
-        }
-
-        List<Partition> partitions = new ArrayList<>();
-        try {
-            for (int i = 0; i < partitionSegments; i++) {
-                Future<List<Partition>> futurePartitions = completionService.take();
-                partitions.addAll(futurePartitions.get());
-            }
-        }
-        catch (ExecutionException | InterruptedException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed to fetch partitions from Glue Data Catalog", e);
-        }
-
-        partitions.sort(PARTITION_COMPARATOR);
-        return partitions;
-    }
-
-    private List<Partition> getPartitions(Table table, String expression, @Nullable Segment segment)
-    {
-        try {
-            return stats.getGetPartitions().call(() -> {
-                List<Partition> partitions = new ArrayList<>();
-                String nextToken = null;
-
-                // Reuse immutable field instances opportunistically between partitions
-                GluePartitionConverter converter = new GluePartitionConverter(table);
-
-                do {
-                    GetPartitionsResult result = glueClient.getPartitions(new GetPartitionsRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(table.getDatabaseName())
-                            .withTableName(table.getTableName())
-                            .withExpression(expression)
-                            .withSegment(segment)
-                            .withNextToken(nextToken)
-                            .withMaxResults(AWS_GLUE_GET_PARTITIONS_MAX_RESULTS));
-                    result.getPartitions().stream()
-                            .map(converter)
-                            .forEach(partitions::add);
-                    nextToken = result.getNextToken();
-                }
-                while (nextToken != null);
-
-                return partitions;
-            });
-        }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    private static List<String> buildPartitionNames(List<Column> partitionColumns, List<Partition> partitions)
-    {
-        return mappedCopy(partitions, partition -> makePartitionName(partitionColumns, partition.getValues()));
-    }
-
-    /**
-     * <pre>
-     * Ex: Partition keys = ['a', 'b']
-     *     Partition names = ['a=1/b=2', 'a=2/b=2']
-     * </pre>
-     *
-     * @param partitionNames List of full partition names
-     * @return Mapping of partition name to partition object
-     */
-    @Override
-    public Map<String, Optional<Partition>> getPartitionsByNames(HiveIdentity identity, Table table, List<String> partitionNames)
-    {
-        return stats.getGetPartitionByName().call(() -> getPartitionsByNames(table, partitionNames));
-    }
-
-    private Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
-    {
-        requireNonNull(partitionNames, "partitionNames is null");
-        if (partitionNames.isEmpty()) {
-            return ImmutableMap.of();
-        }
-
-        List<Partition> partitions = batchGetPartition(table, partitionNames);
-
-        Map<String, List<String>> partitionNameToPartitionValuesMap = partitionNames.stream()
-                .collect(toMap(identity(), HiveUtil::toPartitionValues));
-        Map<List<String>, Partition> partitionValuesToPartitionMap = partitions.stream()
-                .collect(toMap(Partition::getValues, identity()));
-
-        ImmutableMap.Builder<String, Optional<Partition>> resultBuilder = ImmutableMap.builder();
-        for (Entry<String, List<String>> entry : partitionNameToPartitionValuesMap.entrySet()) {
-            Partition partition = partitionValuesToPartitionMap.get(entry.getValue());
-            resultBuilder.put(entry.getKey(), Optional.ofNullable(partition));
-        }
-        return resultBuilder.build();
-    }
-
-    private List<Partition> batchGetPartition(Table table, List<String> partitionNames)
-    {
-        try {
-            List<Future<BatchGetPartitionResult>> batchGetPartitionFutures = new ArrayList<>();
-
-            for (List<String> partitionNamesBatch : Lists.partition(partitionNames, BATCH_GET_PARTITION_MAX_PAGE_SIZE)) {
-                List<PartitionValueList> partitionValuesBatch = mappedCopy(partitionNamesBatch, partitionName -> new PartitionValueList().withValues(toPartitionValues(partitionName)));
-                batchGetPartitionFutures.add(glueClient.batchGetPartitionAsync(new BatchGetPartitionRequest()
-                        .withCatalogId(catalogId)
-                        .withDatabaseName(table.getDatabaseName())
-                        .withTableName(table.getTableName())
-                        .withPartitionsToGet(partitionValuesBatch)));
-            }
-
-            // Reuse immutable field instances opportunistically between partitions
-            GluePartitionConverter converter = new GluePartitionConverter(table);
-            ImmutableList.Builder<Partition> resultsBuilder = ImmutableList.builderWithExpectedSize(partitionNames.size());
-            for (Future<BatchGetPartitionResult> future : batchGetPartitionFutures) {
-                future.get().getPartitions().stream()
-                        .map(converter)
-                        .forEach(resultsBuilder::add);
-            }
-
-            return resultsBuilder.build();
-        }
-        catch (AmazonServiceException | InterruptedException | ExecutionException e) {
-            if (e instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    @Override
-    public void addPartitions(HiveIdentity identity, String databaseName, String tableName, List<PartitionWithStatistics> partitions)
-    {
-        try {
-            stats.getAddPartitions().call(() -> {
-                List<Future<BatchCreatePartitionResult>> futures = new ArrayList<>();
-
-                for (List<PartitionWithStatistics> partitionBatch : Lists.partition(partitions, BATCH_CREATE_PARTITION_MAX_PAGE_SIZE)) {
-                    List<PartitionInput> partitionInputs = mappedCopy(partitionBatch, partition -> GlueInputConverter.convertPartition(partition));
-                    futures.add(glueClient.batchCreatePartitionAsync(new BatchCreatePartitionRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withTableName(tableName)
-                            .withPartitionInputList(partitionInputs)));
-                }
-
-                for (Future<BatchCreatePartitionResult> future : futures) {
-                    try {
-                        BatchCreatePartitionResult result = future.get();
-                        propagatePartitionErrorToTrinoException(databaseName, tableName, result.getErrors());
-                    }
-                    catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new TrinoException(HIVE_METASTORE_ERROR, e);
-                    }
-                }
-
-                Set<GlueColumnStatisticsProvider.PartitionStatisticsUpdate> updates = partitions.stream()
-                        .map(partitionWithStatistics -> new GlueColumnStatisticsProvider.PartitionStatisticsUpdate(
-                                partitionWithStatistics.getPartition(),
-                                partitionWithStatistics.getStatistics().getColumnStatistics()))
-                        .collect(toImmutableSet());
-                columnStatisticsProvider.updatePartitionStatistics(updates);
-
-                return null;
-            });
-        }
-        catch (AmazonServiceException | ExecutionException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-    }
-
-    private static void propagatePartitionErrorToTrinoException(String databaseName, String tableName, List<PartitionError> partitionErrors)
-    {
-        if (partitionErrors != null && !partitionErrors.isEmpty()) {
-            ErrorDetail errorDetail = partitionErrors.get(0).getErrorDetail();
-            String glueExceptionCode = errorDetail.getErrorCode();
-
-            switch (glueExceptionCode) {
-                case "AlreadyExistsException":
-                    throw new TrinoException(ALREADY_EXISTS, errorDetail.getErrorMessage());
-                case "EntityNotFoundException":
-                    throw new TableNotFoundException(new SchemaTableName(databaseName, tableName), errorDetail.getErrorMessage());
-                default:
-                    throw new TrinoException(HIVE_METASTORE_ERROR, errorDetail.getErrorCode() + ": " + errorDetail.getErrorMessage());
-            }
-        }
-    }
-
-    @Override
-    public void dropPartition(HiveIdentity identity, String databaseName, String tableName, List<String> parts, boolean deleteData)
-    {
-        Table table = getExistingTable(identity, databaseName, tableName);
-        Partition partition = getPartition(identity, table, parts)
-                .orElseThrow(() -> new PartitionNotFoundException(new SchemaTableName(databaseName, tableName), parts));
 
         try {
-            stats.getDropPartition().call(() ->
-                    glueClient.deletePartition(new DeletePartitionRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withTableName(tableName)
-                            .withPartitionValues(parts)));
+            return runParallel(IntStream.range(0, partitionSegments)
+                    .mapToObj(segmentNumber -> (Callable<Set<PartitionName>>) () -> getPartitionNames(
+                            cachePartition,
+                            databaseName,
+                            tableName,
+                            glueExpression,
+                            Segment.builder()
+                                    .segmentNumber(segmentNumber)
+                                    .totalSegments(partitionSegments)
+                                    .build()))
+                    .toList())
+                    .stream()
+                    .flatMap(Collection::stream)
+                    .collect(toImmutableSet());
         }
-        catch (AmazonServiceException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
-        }
-
-        String partLocation = partition.getStorage().getLocation();
-        if (deleteData && isManagedTable(table) && !isNullOrEmpty(partLocation)) {
-            deleteDir(hdfsContext, hdfsEnvironment, new Path(partLocation), true);
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, e.getCause());
         }
     }
 
-    @Override
-    public void alterPartition(HiveIdentity identity, String databaseName, String tableName, PartitionWithStatistics partition)
+    private Set<PartitionName> getPartitionNames(Consumer<Partition> cachePartition, String databaseName, String tableName, String expression, @Nullable Segment segment)
+            throws EntityNotFoundException
     {
         try {
-            PartitionInput newPartition = convertPartition(partition);
-            stats.getAlterPartition().call(() ->
-                    glueClient.updatePartition(new UpdatePartitionRequest()
-                            .withCatalogId(catalogId)
-                            .withDatabaseName(databaseName)
-                            .withTableName(tableName)
-                            .withPartitionInput(newPartition)
-                            .withPartitionValueList(partition.getPartition().getValues())));
-            columnStatisticsProvider.updatePartitionStatistics(
-                    partition.getPartition(),
-                    partition.getStatistics().getColumnStatistics());
+            return stats.getGetPartitionNames().call(() -> glueClient.getPartitionsPaginator(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .tableName(tableName)
+                            .expression(expression)
+                            .segment(segment)
+                            .maxResults(AWS_GLUE_GET_PARTITIONS_MAX_RESULTS)).stream()
+                    .map(GetPartitionsResponse::partitions)
+                    .flatMap(List::stream)
+                    .map(partition -> GlueConverter.fromGluePartition(databaseName, tableName, partition))
+                    .peek(cachePartition)
+                    .map(Partition::getValues)
+                    .map(PartitionName::new)
+                    .collect(toImmutableSet()));
         }
         catch (EntityNotFoundException e) {
-            throw new PartitionNotFoundException(new SchemaTableName(databaseName, tableName), partition.getPartition().getValues());
+            throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
         }
-        catch (AmazonServiceException e) {
+        catch (SdkException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
     }
+
+    @Override
+    public Optional<Partition> getPartition(Table table, List<String> partitionValues)
+    {
+        String databaseName = table.getDatabaseName();
+        String tableName = table.getTableName();
+        PartitionName partitionName = new PartitionName(partitionValues);
+        return glueCache.getPartition(databaseName, tableName, partitionName, () -> getPartition(databaseName, tableName, partitionName));
+    }
+
+    private Optional<Partition> getPartition(String databaseName, String tableName, PartitionName partitionName)
+    {
+        try {
+            GetPartitionResponse result = stats.getGetPartition().call(() -> glueClient.getPartition(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .tableName(tableName)
+                    .partitionValues(partitionName.partitionValues())));
+            return Optional.of(GlueConverter.fromGluePartition(databaseName, tableName, result.partition()));
+        }
+        catch (EntityNotFoundException e) {
+            return Optional.empty();
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+    }
+
+    @Override
+    public Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
+    {
+        List<PartitionName> names = partitionNames.stream()
+                .map(HivePartitionManager::extractPartitionValues)
+                .map(PartitionName::new)
+                .collect(toImmutableList());
+        return getPartitionsByNames(table.getDatabaseName(), table.getTableName(), names).entrySet().stream()
+                .collect(toImmutableMap(entry -> makePartitionName(table.getPartitionColumns(), entry.getKey().partitionValues()), Entry::getValue));
+    }
+
+    private Map<PartitionName, Optional<Partition>> getPartitionsByNames(String databaseName, String tableName, Collection<PartitionName> partitionNames)
+    {
+        Collection<Partition> partitions = glueCache.batchGetPartitions(
+                databaseName,
+                tableName,
+                partitionNames,
+                (cachePartition, missingPartitions) -> batchGetPartition(databaseName, tableName, missingPartitions, cachePartition));
+        Map<PartitionName, Partition> partitionValuesToPartitionMap = partitions.stream()
+                .collect(toMap(partition -> new PartitionName(partition.getValues()), identity()));
+
+        ImmutableMap.Builder<PartitionName, Optional<Partition>> resultBuilder = ImmutableMap.builder();
+        for (PartitionName partitionName : partitionNames) {
+            Partition partition = partitionValuesToPartitionMap.get(partitionName);
+            resultBuilder.put(partitionName, Optional.ofNullable(partition));
+        }
+        return resultBuilder.buildOrThrow();
+    }
+
+    private Collection<Partition> batchGetPartition(String databaseName, String tableName, Collection<PartitionName> partitionNames, Consumer<Partition> cachePartition)
+            throws EntityNotFoundException
+    {
+        try {
+            List<PartitionValueList> pendingPartitions = partitionNames.stream()
+                    .map(partitionName -> PartitionValueList.builder().values(partitionName.partitionValues()).build())
+                    .collect(toCollection(ArrayList::new));
+
+            ImmutableList.Builder<Partition> resultsBuilder = ImmutableList.builderWithExpectedSize(partitionNames.size());
+            while (!pendingPartitions.isEmpty()) {
+                List<BatchGetPartitionResponse> responses = runParallel(Lists.partition(pendingPartitions, BATCH_GET_PARTITION_MAX_PAGE_SIZE).stream()
+                        .map(partitions -> (Callable<BatchGetPartitionResponse>) () -> stats.getGetPartitions().call(() -> glueClient.batchGetPartition(builder -> builder
+                                .applyMutation(glueContext::configureClient)
+                                .databaseName(databaseName)
+                                .tableName(tableName)
+                                .partitionsToGet(partitions))))
+                        .toList());
+                pendingPartitions.clear();
+
+                for (var response : responses) {
+                    // In the unlikely scenario where batchGetPartition call cannot make progress on retrieving partitions, avoid infinite loop.
+                    // We fail only in case there are still unprocessedKeys. Case with empty partitions and empty unprocessedKeys is correct in case partitions from request are not found.
+                    if (response.partitions().isEmpty() && !response.unprocessedKeys().isEmpty()) {
+                        throw new TrinoException(HIVE_METASTORE_ERROR, "Cannot make progress retrieving partitions. Unable to retrieve partitions: " + response.unprocessedKeys());
+                    }
+
+                    response.partitions().stream()
+                            .map(partition -> GlueConverter.fromGluePartition(databaseName, tableName, partition))
+                            .peek(cachePartition)
+                            .forEach(resultsBuilder::add);
+                    pendingPartitions.addAll(response.unprocessedKeys());
+                }
+            }
+            return resultsBuilder.build();
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed fetching partitions for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+    }
+
+    @Override
+    public void addPartitions(String databaseName, String tableName, List<PartitionWithStatistics> partitionsWithStatistics)
+    {
+        if (partitionsWithStatistics.isEmpty()) {
+            return;
+        }
+        partitionsWithStatistics.stream()
+                .map(PartitionWithStatistics::getPartition)
+                .collect(toImmutableList())
+                .forEach(partition -> {
+                    if (!partition.getDatabaseName().equals(databaseName) ||
+                            !partition.getTableName().equals(tableName)) {
+                        throw new TrinoException(NOT_SUPPORTED, "All partitions must belong to the same table");
+                    }
+                });
+
+        List<Partition> updatedPartitions = partitionsWithStatistics.stream()
+                .map(partitionWithStatistics -> {
+                    Partition partition = partitionWithStatistics.getPartition();
+                    HiveBasicStatistics basicStatistics = partitionWithStatistics.getStatistics().basicStatistics();
+                    return partition.withParameters(updateStatisticsParameters(partition.getParameters(), basicStatistics));
+                })
+                .toList();
+        var createPartitionTasks = Lists.partition(updatedPartitions, BATCH_UPDATE_PARTITION_MAX_PAGE_SIZE).stream()
+                .map(partitionBatch -> (Callable<Void>) () -> {
+                    stats.getCreatePartitions().call(() -> glueClient.batchCreatePartition(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .tableName(tableName)
+                            .partitionInputList(partitionBatch.stream()
+                                    .map(GlueConverter::toGluePartitionInput)
+                                    .collect(toImmutableList()))));
+                    return null;
+                })
+                .toList();
+        try {
+            runParallel(createPartitionTasks);
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof AlreadyExistsException) {
+                throw new TrinoException(ALREADY_EXISTS, "Partition already exists in table %s.%s: %s".formatted(databaseName, tableName, e.getCause().getMessage()));
+            }
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new TableNotFoundException(new SchemaTableName(databaseName, tableName));
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed creating partitions for %s.%s: %s".formatted(databaseName, tableName, e.getCause().getMessage()));
+        }
+
+        // statistics are created after partitions because it is not clear if ordering matters in Glue
+        var createStatisticsTasks = partitionsWithStatistics.stream()
+                .map(partitionWithStatistics -> createUpdatePartitionStatisticsTasks(
+                        StatisticsUpdateMode.OVERWRITE_ALL,
+                        partitionWithStatistics.getPartition(),
+                        partitionWithStatistics.getStatistics().columnStatistics()))
+                .flatMap(Collection::stream)
+                .collect(toImmutableList());
+        try {
+            runParallel(createStatisticsTasks);
+        }
+        catch (ExecutionException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed creating partition column statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+    }
+
+    @Override
+    public void dropPartition(String databaseName, String tableName, List<String> partitionValues, boolean deleteData)
+    {
+        PartitionName partitionName = new PartitionName(partitionValues);
+        Optional<Location> location = Optional.empty();
+        if (deleteData) {
+            Partition partition = getPartition(databaseName, tableName, partitionName)
+                    .orElseThrow(() -> new PartitionNotFoundException(new SchemaTableName(databaseName, tableName), partitionValues));
+            location = Optional.of(Strings.nullToEmpty(partition.getStorage().getLocation()))
+                    .map(Location::of);
+        }
+        try {
+            stats.getDeletePartition().call(() -> glueClient.deletePartition(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .tableName(tableName)
+                    .partitionValues(partitionValues)));
+        }
+        catch (EntityNotFoundException e) {
+            throw new PartitionNotFoundException(new SchemaTableName(databaseName, tableName), partitionValues);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidatePartition(databaseName, tableName, partitionName);
+        }
+
+        location.ifPresent(this::deleteDir);
+    }
+
+    @Override
+    public void alterPartition(String databaseName, String tableName, PartitionWithStatistics partitionWithStatistics)
+    {
+        if (!partitionWithStatistics.getPartition().getDatabaseName().equals(databaseName) || !partitionWithStatistics.getPartition().getTableName().equals(tableName)) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Partition names must match table name");
+        }
+
+        alterPartition(partitionWithStatistics);
+    }
+
+    private void alterPartition(PartitionWithStatistics partitionWithStatistics)
+    {
+        Partition partition = partitionWithStatistics.getPartition();
+        try {
+            HiveBasicStatistics basicStatistics = partitionWithStatistics.getStatistics().basicStatistics();
+            PartitionInput newPartition = toGluePartitionInput(partition.withParameters(updateStatisticsParameters(partition.getParameters(), basicStatistics)));
+            stats.getUpdatePartition().call(() -> glueClient.updatePartition(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(partition.getDatabaseName())
+                    .tableName(partition.getTableName())
+                    .partitionInput(newPartition)
+                    .partitionValueList(partition.getValues())));
+        }
+        catch (EntityNotFoundException e) {
+            throw new PartitionNotFoundException(partition.getSchemaTableName(), partition.getValues());
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidatePartition(partition.getDatabaseName(), partition.getTableName(), new PartitionName(partition.getValues()));
+        }
+
+        try {
+            runParallel(createUpdatePartitionStatisticsTasks(StatisticsUpdateMode.OVERWRITE_ALL, partition, partitionWithStatistics.getStatistics().columnStatistics()));
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                throw new PartitionNotFoundException(new SchemaTableName(partition.getDatabaseName(), partition.getTableName()), partition.getValues());
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed updating partition column statistics for %s %s".formatted(partition.getSchemaTableName(), partition.getValues()), e.getCause());
+        }
+        finally {
+            // this redundant, but be safe in case stats were cached before the update
+            glueCache.invalidatePartition(partition.getDatabaseName(), partition.getTableName(), new PartitionName(partition.getValues()));
+        }
+    }
+
+    @Override
+    public Map<String, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(
+            String databaseName,
+            String tableName,
+            Set<String> partitionNames,
+            Set<String> columnNames)
+    {
+        checkArgument(!columnNames.isEmpty(), "columnNames is empty");
+        Map<PartitionName, String> partitionsNameMap = partitionNames.stream()
+                .collect(toImmutableMap(partitionName -> new PartitionName(HivePartitionManager.extractPartitionValues(partitionName)), identity()));
+        return getPartitionColumnStatistics(databaseName, tableName, partitionsNameMap.keySet(), columnNames).entrySet().stream()
+                .collect(toImmutableMap(entry -> partitionsNameMap.get(entry.getKey()), Entry::getValue));
+    }
+
+    private Map<PartitionName, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(String databaseName, String tableName, Collection<PartitionName> partitionNames, Set<String> columnNames)
+            throws EntityNotFoundException
+    {
+        Map<PartitionName, Map<String, HiveColumnStatistics>> columnStats;
+        try {
+            columnStats = runParallel(partitionNames.stream()
+                    .map(partitionName -> (Callable<Entry<PartitionName, Map<String, HiveColumnStatistics>>>) () -> entry(
+                            partitionName,
+                            glueCache.getPartitionColumnStatistics(
+                                    databaseName,
+                                    tableName,
+                                    partitionName,
+                                    columnNames,
+                                    missingColumnNames -> getPartitionColumnStatisticsInternal(databaseName, tableName, partitionName, missingColumnNames))))
+                    .collect(toImmutableList()))
+                    .stream()
+                    .collect(toImmutableMap(Entry::getKey, Entry::getValue));
+        }
+        catch (ExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed fetching partition statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+
+        // use empty statistics for missing partitions
+        return partitionNames.stream()
+                .collect(toImmutableMap(identity(), name -> columnStats.getOrDefault(name, ImmutableMap.of())));
+    }
+
+    private Map<String, HiveColumnStatistics> getPartitionColumnStatisticsInternal(String databaseName, String tableName, PartitionName partitionName, Set<String> columnNames)
+            throws EntityNotFoundException
+    {
+        var columnStatsTasks = Lists.partition(ImmutableList.copyOf(columnNames), GLUE_COLUMN_READ_STAT_PAGE_SIZE).stream()
+                .map(partialColumns -> (Callable<List<ColumnStatistics>>) () -> stats.getGetColumnStatisticsForPartition().call(() -> glueClient.getColumnStatisticsForPartition(builder -> builder
+                                .applyMutation(glueContext::configureClient)
+                                .databaseName(databaseName)
+                                .tableName(tableName)
+                                .partitionValues(partitionName.partitionValues())
+                                .columnNames(partialColumns))
+                        .columnStatisticsList()))
+                .collect(toImmutableList());
+
+        try {
+            var glueColumnStatistics = runParallel(columnStatsTasks);
+            return fromGlueStatistics(glueColumnStatistics);
+        }
+        catch (ExecutionException e) {
+            if (e.getCause() instanceof EntityNotFoundException) {
+                return ImmutableMap.of();
+            }
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed fetching column statistics for %s.%s %s".formatted(databaseName, tableName, partitionName), e.getCause());
+        }
+    }
+
+    @Override
+    public void updatePartitionStatistics(Table table, StatisticsUpdateMode mode, Map<String, PartitionStatistics> partitionUpdates)
+    {
+        batchUpdatePartitionStatistics(table.getDatabaseName(), table.getTableName(), mode, partitionUpdates.entrySet().stream()
+                // filter out empty statistics for merge incremental mode
+                .filter(entry -> mode != StatisticsUpdateMode.MERGE_INCREMENTAL || !entry.getValue().basicStatistics().getRowCount().equals(OptionalLong.of(0)))
+                .collect(toImmutableMap(entry -> new PartitionName(HivePartitionManager.extractPartitionValues(entry.getKey())), Entry::getValue)));
+    }
+
+    private void batchUpdatePartitionStatistics(String databaseName, String tableName, StatisticsUpdateMode mode, Map<PartitionName, PartitionStatistics> newStatistics)
+            throws EntityNotFoundException
+    {
+        // partitions are required for update
+        // the glue cache is not used here because we need up-to-date partitions for the read-update-write operation
+        // loaded partitions are not cached here since the partition values are invalidated after the update
+        Collection<Partition> partitions = batchGetPartition(databaseName, tableName, ImmutableList.copyOf(newStatistics.keySet()), _ -> {});
+
+        // existing column statistics are required for the columns being updated when in merge incremental mode
+        // this is fetched before the basic statistics are updated, to avoid reloading in the case of retries updating basic statistics
+        Map<PartitionName, Map<String, HiveColumnStatistics>> existingColumnStatistics;
+        if (mode == StatisticsUpdateMode.MERGE_INCREMENTAL) {
+            try {
+                existingColumnStatistics = runParallel(newStatistics.entrySet().stream()
+                        .map(entry -> (Callable<Entry<PartitionName, Map<String, HiveColumnStatistics>>>) () -> {
+                            PartitionName partitionName = entry.getKey();
+                            Map<String, HiveColumnStatistics> columnStatistics = getPartitionColumnStatisticsInternal(databaseName, tableName, partitionName, entry.getValue().columnStatistics().keySet());
+                            return entry(partitionName, columnStatistics);
+                        })
+                        .collect(toImmutableList()))
+                        .stream()
+                        .collect(toImmutableMap(Entry::getKey, Entry::getValue));
+            }
+            catch (ExecutionException e) {
+                throwIfUnchecked(e.getCause());
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Failed fetching current partition statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+            }
+        }
+        else {
+            existingColumnStatistics = ImmutableMap.of();
+        }
+
+        List<PartitionStatisticsUpdate> partitionStatisticsUpdates = new ArrayList<>();
+        for (Partition partition : partitions) {
+            PartitionName partitionName = new PartitionName(partition.getValues());
+            PartitionStatistics existingStats = new PartitionStatistics(
+                    getHiveBasicStatistics(partition.getParameters()),
+                    existingColumnStatistics.getOrDefault(partitionName, ImmutableMap.of()));
+            PartitionStatistics newStats = newStatistics.get(partitionName);
+            PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(existingStats, newStats);
+            Partition updatedPartition = partition.withParameters(updateStatisticsParameters(partition.getParameters(), updatedStatistics.basicStatistics()));
+            boolean basicStatsUpdated = !updatedStatistics.basicStatistics().equals(existingStats.basicStatistics());
+            partitionStatisticsUpdates.add(new PartitionStatisticsUpdate(updatedPartition, basicStatsUpdated, updatedStatistics.columnStatistics()));
+        }
+
+        // partitions and statistics are updated in concurrently
+        List<Callable<Void>> tasks = new ArrayList<>();
+        partitionStatisticsUpdates.stream()
+                .map(update -> createUpdatePartitionStatisticsTasks(mode, update.updatedPartition(), update.updatedStatistics()))
+                .flatMap(Collection::stream)
+                .forEach(tasks::add);
+
+        List<Partition> updatedPartitions = partitionStatisticsUpdates.stream()
+                .filter(PartitionStatisticsUpdate::basicStatsUpdated)
+                .map(PartitionStatisticsUpdate::updatedPartition)
+                .collect(toImmutableList());
+        Lists.partition(updatedPartitions, BATCH_UPDATE_PARTITION_MAX_PAGE_SIZE).stream()
+                .map(partitionBatch -> (Callable<Void>) () -> {
+                    stats.getBatchUpdatePartition().call(() -> glueClient.batchUpdatePartition(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .tableName(tableName)
+                            .entries(partitionBatch.stream()
+                                    .map(partition -> BatchUpdatePartitionRequestEntry.builder()
+                                            .partitionValueList(partition.getValues())
+                                            .partitionInput(toGluePartitionInput(partition))
+                                            .build())
+                                    .collect(toImmutableList()))));
+                    return null;
+                })
+                .forEach(tasks::add);
+
+        try {
+            runParallel(tasks);
+        }
+        catch (ExecutionException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, "Failed updating partition column statistics for %s.%s".formatted(databaseName, tableName), e.getCause());
+        }
+    }
+
+    private List<Callable<Void>> createUpdatePartitionStatisticsTasks(StatisticsUpdateMode mode, Partition partition, Map<String, HiveColumnStatistics> updatedStatistics)
+    {
+        Map<String, Column> columns = partition.getColumns().stream()
+                .collect(toImmutableMap(Column::getName, identity()));
+
+        Map<Column, HiveColumnStatistics> statisticsByColumn = columns.values().stream()
+                .filter(column -> updatedStatistics.containsKey(column.getName()))
+                .collect(toImmutableMap(identity(), column -> updatedStatistics.get(column.getName())));
+
+        Set<String> removeColumnStatistics = switch (mode) {
+            case OVERWRITE_SOME_COLUMNS -> ImmutableSet.of();
+            case OVERWRITE_ALL, MERGE_INCREMENTAL -> columns.entrySet().stream()
+                    // all columns not being updated are removed
+                    .filter(entry -> !statisticsByColumn.containsKey(entry.getValue()))
+                    .map(Entry::getKey)
+                    .collect(Collectors.toSet());
+            case UNDO_MERGE_INCREMENTAL, CLEAR_ALL -> columns.keySet();
+        };
+
+        ImmutableList.Builder<Callable<Void>> tasks = ImmutableList.builder();
+        Lists.partition(toGlueColumnStatistics(statisticsByColumn), GLUE_COLUMN_WRITE_STAT_PAGE_SIZE).stream()
+                .map(chunk -> (Callable<Void>) () -> {
+                    stats.getUpdateColumnStatisticsForPartition().call(() -> glueClient.updateColumnStatisticsForPartition(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(partition.getDatabaseName())
+                            .tableName(partition.getTableName())
+                            .partitionValues(partition.getValues())
+                            .columnStatisticsList(chunk)));
+                    return null;
+                })
+                .forEach(tasks::add);
+        removeColumnStatistics.stream()
+                .map(columnName -> (Callable<Void>) () -> {
+                    stats.getDeleteColumnStatisticsForPartition().call(() -> glueClient.deleteColumnStatisticsForPartition(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(partition.getDatabaseName())
+                            .tableName(partition.getTableName())
+                            .partitionValues(partition.getValues())
+                            .columnName(columnName)));
+                    return null;
+                })
+                .forEach(tasks::add);
+        return tasks.build();
+    }
+
+    private record PartitionStatisticsUpdate(Partition updatedPartition, boolean basicStatsUpdated, Map<String, HiveColumnStatistics> updatedStatistics) {}
+
+    //
+    // Function management
+    //
+
+    @Override
+    public boolean functionExists(String databaseName, String functionName, String signatureToken)
+    {
+        try {
+            // this call is only used for create/drop function so is not worth caching
+            stats.getUpdateUserDefinedFunction().call(() -> glueClient.getUserDefinedFunction(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .functionName(metastoreFunctionName(functionName, signatureToken))));
+            return true;
+        }
+        catch (software.amazon.awssdk.services.glue.model.EntityNotFoundException e) {
+            return false;
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+    }
+
+    @Override
+    public Collection<LanguageFunction> getAllFunctions(String databaseName)
+    {
+        return glueCache.getAllFunctions(databaseName, () -> getFunctionsByPatternInternal(databaseName, "trino__.*"));
+    }
+
+    @Override
+    public Collection<LanguageFunction> getFunctions(String databaseName, String functionName)
+    {
+        return glueCache.getFunction(databaseName, functionName, () -> getFunctionsByPatternInternal(databaseName, "trino__" + Pattern.quote(functionName) + "__.*"));
+    }
+
+    private Collection<LanguageFunction> getFunctionsByPatternInternal(String databaseName, String functionNamePattern)
+    {
+        try {
+            return stats.getGetUserDefinedFunctions().call(() -> glueClient.getUserDefinedFunctionsPaginator(builder -> builder
+                            .applyMutation(glueContext::configureClient)
+                            .databaseName(databaseName)
+                            .pattern(functionNamePattern)
+                            .maxResults(AWS_GLUE_GET_FUNCTIONS_MAX_RESULTS)).stream()
+                    .map(GetUserDefinedFunctionsResponse::userDefinedFunctions)
+                    .flatMap(List::stream)
+                    .map(GlueConverter::fromGlueFunction)
+                    .collect(toImmutableList()));
+        }
+        catch (software.amazon.awssdk.services.glue.model.EntityNotFoundException | AccessDeniedException e) {
+            return ImmutableList.of();
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+    }
+
+    @Override
+    public void createFunction(String databaseName, String functionName, LanguageFunction function)
+    {
+        if (functionName.contains("__")) {
+            throw new TrinoException(NOT_SUPPORTED, "Function names with double underscore are not supported");
+        }
+        try {
+            software.amazon.awssdk.services.glue.model.UserDefinedFunctionInput functionInput = toGlueFunctionInput(functionName, function);
+            stats.getCreateUserDefinedFunction().call(() -> glueClient.createUserDefinedFunction(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .functionInput(functionInput)));
+        }
+        catch (software.amazon.awssdk.services.glue.model.AlreadyExistsException e) {
+            throw new TrinoException(ALREADY_EXISTS, "Function already exists: %s.%s".formatted(databaseName, functionName), e);
+        }
+        catch (software.amazon.awssdk.services.glue.model.EntityNotFoundException e) {
+            throw new SchemaNotFoundException(databaseName, e);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateFunction(databaseName, functionName);
+        }
+    }
+
+    @Override
+    public void replaceFunction(String databaseName, String functionName, LanguageFunction function)
+    {
+        try {
+            UserDefinedFunctionInput functionInput = toGlueFunctionInput(functionName, function);
+            stats.getUpdateUserDefinedFunction().call(() -> glueClient.updateUserDefinedFunction(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .functionName(metastoreFunctionName(functionName, function.signatureToken()))
+                    .functionInput(functionInput)));
+        }
+        catch (software.amazon.awssdk.services.glue.model.EntityNotFoundException e) {
+            throw new TrinoException(FUNCTION_NOT_FOUND, "Function not found: %s.%s".formatted(databaseName, functionName), e);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateFunction(databaseName, functionName);
+        }
+    }
+
+    @Override
+    public void dropFunction(String databaseName, String functionName, String signatureToken)
+    {
+        try {
+            stats.getDeleteUserDefinedFunction().call(() -> glueClient.deleteUserDefinedFunction(builder -> builder
+                    .applyMutation(glueContext::configureClient)
+                    .databaseName(databaseName)
+                    .functionName(metastoreFunctionName(functionName, signatureToken))));
+        }
+        catch (software.amazon.awssdk.services.glue.model.EntityNotFoundException e) {
+            throw new TrinoException(FUNCTION_NOT_FOUND, "Function not found: %s.%s".formatted(databaseName, functionName), e);
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
+        finally {
+            glueCache.invalidateFunction(databaseName, functionName);
+        }
+    }
+
+    //
+    // Glue does not support permissions management or ACID transactions
+    //
 
     @Override
     public void createRole(String role, String grantor)
@@ -1075,12 +1526,6 @@ public class GlueHiveMetastore
     }
 
     @Override
-    public Set<RoleGrant> listGrantedPrincipals(String role)
-    {
-        throw new TrinoException(NOT_SUPPORTED, "listPrincipals is not supported by Glue");
-    }
-
-    @Override
     public Set<RoleGrant> listRoleGrants(HivePrincipal principal)
     {
         if (principal.getType() == USER) {
@@ -1090,26 +1535,85 @@ public class GlueHiveMetastore
     }
 
     @Override
-    public void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, Set<HivePrivilegeInfo> privileges)
+    public void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilegeInfo.HivePrivilege> privileges, boolean grantOption)
     {
         throw new TrinoException(NOT_SUPPORTED, "grantTablePrivileges is not supported by Glue");
     }
 
     @Override
-    public void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, Set<HivePrivilegeInfo> privileges)
+    public void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilegeInfo.HivePrivilege> privileges, boolean grantOption)
     {
         throw new TrinoException(NOT_SUPPORTED, "revokeTablePrivileges is not supported by Glue");
     }
 
     @Override
-    public Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, String tableOwner, Optional<HivePrincipal> principal)
+    public Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, Optional<String> tableOwner, Optional<HivePrincipal> principal)
     {
         return ImmutableSet.of();
     }
 
     @Override
-    public boolean isImpersonationEnabled()
+    public void checkSupportsTransactions()
     {
-        return false;
+        throw new TrinoException(NOT_SUPPORTED, "Glue does not support ACID tables");
+    }
+
+    /**
+     * Run all tasks on executor returning as soon as all complete or any task fails.
+     * Upon task execution failure, other tasks are canceled and interrupted, but not waited
+     * for.
+     *
+     * @return results of all tasks in any order
+     * @throws ExecutionException if any task fails; exception cause is the first task failure
+     */
+    private <T> List<T> runParallel(Collection<Callable<T>> tasks)
+            throws ExecutionException
+    {
+        return processWithAdditionalThreads(tasks, executor);
+    }
+
+    public enum TableKind
+    {
+        OTHER, DELTA, ICEBERG, HUDI
+    }
+
+    private static Predicate<software.amazon.awssdk.services.glue.model.Table> createTablePredicate(Set<TableKind> visibleTableKinds)
+    {
+        // nothing is visible
+        if (visibleTableKinds.isEmpty()) {
+            return _ -> false;
+        }
+
+        // everything is visible
+        if (visibleTableKinds.equals(ImmutableSet.copyOf(TableKind.values()))) {
+            return _ -> true;
+        }
+
+        // exclusion
+        if (visibleTableKinds.contains(TableKind.OTHER)) {
+            EnumSet<TableKind> deniedKinds = EnumSet.complementOf(EnumSet.copyOf(visibleTableKinds));
+            Predicate<software.amazon.awssdk.services.glue.model.Table> tableVisibilityFilter = _ -> true;
+            for (TableKind value : deniedKinds) {
+                tableVisibilityFilter = tableVisibilityFilter.and(not(tableKindPredicate(value)));
+            }
+            return tableVisibilityFilter;
+        }
+
+        // inclusion
+        Predicate<software.amazon.awssdk.services.glue.model.Table> tableVisibilityFilter = _ -> false;
+        for (TableKind tableKind : visibleTableKinds) {
+            tableVisibilityFilter = tableVisibilityFilter.or(tableKindPredicate(tableKind));
+        }
+        return tableVisibilityFilter;
+    }
+
+    private static Predicate<software.amazon.awssdk.services.glue.model.Table> tableKindPredicate(TableKind tableKind)
+    {
+        return switch (tableKind) {
+            case DELTA -> table -> isDeltaLakeTable(table.parameters());
+            case ICEBERG -> table -> isIcebergTable(table.parameters());
+            case HUDI -> table -> table.storageDescriptor() != null && isHudiTable(table.storageDescriptor().inputFormat());
+            case OTHER -> throw new IllegalArgumentException("Predicate can not be created for OTHER");
+        };
     }
 }

@@ -15,19 +15,15 @@ package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.trino.metadata.Metadata;
-import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
-import io.trino.sql.tree.QualifiedName;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.Map;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.SessionTestUtils.TEST_SESSION;
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
 import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -35,77 +31,76 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeSignatureProvider.fromTypes;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
-import static io.trino.util.StructuralTestUtil.mapBlockOf;
 import static io.trino.util.StructuralTestUtil.mapType;
+import static io.trino.util.StructuralTestUtil.sqlMapOf;
 
 public class TestMapUnionAggregation
 {
-    private static final Metadata metadata = createTestMetadataManager();
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
 
     @Test
     public void testSimpleWithDuplicates()
     {
         MapType mapType = mapType(DOUBLE, VARCHAR);
-        ResolvedFunction aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 ImmutableMap.of(23.0, "aaa", 33.0, "bbb", 43.0, "ccc", 53.0, "ddd", 13.0, "eee"),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(DOUBLE, VARCHAR, ImmutableMap.of(23.0, "aaa", 33.0, "bbb", 53.0, "ddd")),
-                        mapBlockOf(DOUBLE, VARCHAR, ImmutableMap.of(43.0, "ccc", 53.0, "ddd", 13.0, "eee"))));
+                        sqlMapOf(DOUBLE, VARCHAR, ImmutableMap.of(23.0, "aaa", 33.0, "bbb", 53.0, "ddd")),
+                        sqlMapOf(DOUBLE, VARCHAR, ImmutableMap.of(43.0, "ccc", 53.0, "ddd", 13.0, "eee"))));
 
         mapType = mapType(DOUBLE, BIGINT);
-        aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union", fromTypes(mapType),
                 ImmutableMap.of(1.0, 99L, 2.0, 99L, 3.0, 99L, 4.0, 44L),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(DOUBLE, BIGINT, ImmutableMap.of(1.0, 99L, 2.0, 99L, 3.0, 99L)),
-                        mapBlockOf(DOUBLE, BIGINT, ImmutableMap.of(1.0, 44L, 2.0, 44L, 4.0, 44L))));
+                        sqlMapOf(DOUBLE, BIGINT, ImmutableMap.of(1.0, 99L, 2.0, 99L, 3.0, 99L)),
+                        sqlMapOf(DOUBLE, BIGINT, ImmutableMap.of(1.0, 44L, 2.0, 44L, 4.0, 44L))));
 
         mapType = mapType(BOOLEAN, BIGINT);
-        aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 ImmutableMap.of(false, 12L, true, 13L),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(BOOLEAN, BIGINT, ImmutableMap.of(false, 12L)),
-                        mapBlockOf(BOOLEAN, BIGINT, ImmutableMap.of(true, 13L, false, 33L))));
+                        sqlMapOf(BOOLEAN, BIGINT, ImmutableMap.of(false, 12L)),
+                        sqlMapOf(BOOLEAN, BIGINT, ImmutableMap.of(true, 13L, false, 33L))));
     }
 
     @Test
     public void testSimpleWithNulls()
     {
         MapType mapType = mapType(DOUBLE, VARCHAR);
-        ResolvedFunction aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
 
         Map<Object, Object> expected = mapOf(23.0, "aaa", 33.0, null, 43.0, "ccc", 53.0, "ddd");
 
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 expected,
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(DOUBLE, VARCHAR, mapOf(23.0, "aaa", 33.0, null, 53.0, "ddd")),
+                        sqlMapOf(DOUBLE, VARCHAR, mapOf(23.0, "aaa", 33.0, null, 53.0, "ddd")),
                         null,
-                        mapBlockOf(DOUBLE, VARCHAR, mapOf(43.0, "ccc", 53.0, "ddd"))));
+                        sqlMapOf(DOUBLE, VARCHAR, mapOf(43.0, "ccc", 53.0, "ddd"))));
     }
 
     @Test
     public void testStructural()
     {
         MapType mapType = mapType(DOUBLE, new ArrayType(VARCHAR));
-        ResolvedFunction aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 ImmutableMap.of(
                         1.0, ImmutableList.of("a", "b"),
                         2.0, ImmutableList.of("c", "d"),
@@ -113,7 +108,7 @@ public class TestMapUnionAggregation
                         4.0, ImmutableList.of("r", "s")),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(
+                        sqlMapOf(
                                 DOUBLE,
                                 new ArrayType(VARCHAR),
                                 ImmutableMap.of(
@@ -123,7 +118,7 @@ public class TestMapUnionAggregation
                                         ImmutableList.of("c", "d"),
                                         3.0,
                                         ImmutableList.of("e", "f"))),
-                        mapBlockOf(
+                        sqlMapOf(
                                 DOUBLE,
                                 new ArrayType(VARCHAR),
                                 ImmutableMap.of(
@@ -135,17 +130,17 @@ public class TestMapUnionAggregation
                                         ImmutableList.of("w", "z")))));
 
         mapType = mapType(DOUBLE, mapType(VARCHAR, VARCHAR));
-        aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 ImmutableMap.of(
                         1.0, ImmutableMap.of("a", "b"),
                         2.0, ImmutableMap.of("c", "d"),
                         3.0, ImmutableMap.of("e", "f")),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(
+                        sqlMapOf(
                                 DOUBLE,
                                 mapType(VARCHAR, VARCHAR),
                                 ImmutableMap.of(
@@ -153,7 +148,7 @@ public class TestMapUnionAggregation
                                         ImmutableMap.of("a", "b"),
                                         2.0,
                                         ImmutableMap.of("c", "d"))),
-                        mapBlockOf(
+                        sqlMapOf(
                                 DOUBLE,
                                 mapType(VARCHAR, VARCHAR),
                                 ImmutableMap.of(
@@ -161,17 +156,17 @@ public class TestMapUnionAggregation
                                         ImmutableMap.of("e", "f")))));
 
         mapType = mapType(new ArrayType(VARCHAR), DOUBLE);
-        aggFunc = metadata.resolveFunction(TEST_SESSION, QualifiedName.of(MapUnionAggregation.NAME), fromTypes(mapType));
         assertAggregation(
-                metadata,
-                aggFunc,
+                FUNCTION_RESOLUTION,
+                "map_union",
+                fromTypes(mapType),
                 ImmutableMap.of(
                         ImmutableList.of("a", "b"), 1.0,
                         ImmutableList.of("c", "d"), 2.0,
                         ImmutableList.of("e", "f"), 3.0),
                 arrayBlockOf(
                         mapType,
-                        mapBlockOf(
+                        sqlMapOf(
                                 new ArrayType(VARCHAR),
                                 DOUBLE,
                                 ImmutableMap.of(
@@ -179,7 +174,7 @@ public class TestMapUnionAggregation
                                         1.0,
                                         ImmutableList.of("e", "f"),
                                         3.0)),
-                        mapBlockOf(
+                        sqlMapOf(
                                 new ArrayType(VARCHAR),
                                 DOUBLE,
                                 ImmutableMap.of(
