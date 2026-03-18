@@ -14,70 +14,73 @@
 package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.Session;
+import com.google.common.io.Closer;
 import io.trino.connector.MockConnectorFactory;
 import io.trino.spi.Plugin;
 import io.trino.spi.connector.ConnectorFactory;
 import io.trino.testing.DistributedQueryRunner;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import io.trino.testing.QueryRunner;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
-import java.time.Duration;
+import java.io.IOException;
 
-import static io.trino.testing.TestingSession.testSessionBuilder;
-import static org.assertj.core.api.Assertions.assertThat;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestConnectorEventListener
 {
     private final EventsCollector generatedEvents = new EventsCollector();
 
-    private DistributedQueryRunner queryRunner;
-    private Session session;
+    private Closer closer;
     private EventsAwaitingQueries queries;
 
-    @BeforeClass
+    @BeforeAll
     public void setUp()
             throws Exception
     {
-        session = testSessionBuilder()
-                .setSystemProperty("task_concurrency", "1")
-                .setCatalog("tpch")
-                .setSchema("tiny")
-                .setClientInfo("{\"clientVersion\":\"testVersion\"}")
+        closer = Closer.create();
+        QueryRunner queryRunner = DistributedQueryRunner.builder(TEST_SESSION)
+                .setWorkerCount(0)
                 .build();
-        queryRunner = DistributedQueryRunner.builder(session).setNodeCount(1).build();
+        closer.register(queryRunner);
+
         queryRunner.installPlugin(new Plugin()
         {
             @Override
             public Iterable<ConnectorFactory> getConnectorFactories()
             {
-                return ImmutableList.of(new MockConnectorFactory.Builder()
+                return ImmutableList.of(MockConnectorFactory.builder()
                         .withEventListener(new TestingEventListener(generatedEvents))
                         .build());
             }
         });
         queryRunner.createCatalog("mock-catalog", "mock");
-        queries = new EventsAwaitingQueries(generatedEvents, queryRunner, Duration.ofSeconds(1));
+
+        queryRunner.getCoordinator().addConnectorEventListeners();
+        queries = new EventsAwaitingQueries(generatedEvents, queryRunner);
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
+            throws IOException
     {
-        queryRunner.close();
-        queryRunner = null;
+        if (closer != null) {
+            closer.close();
+        }
+        closer = null;
     }
 
     @Test
     public void testConnectorEventHandlerReceivingEvents()
             throws Exception
     {
-        queries.runQueryAndWaitForEvents("SELECT 1", 3, session);
-
-        assertThat(generatedEvents.getQueryCreatedEvents())
-                .size().isEqualTo(1);
-        assertThat(generatedEvents.getQueryCompletedEvents())
-                .size().isEqualTo(1);
+        queries.runQueryAndWaitForEvents("SELECT 1", TEST_SESSION).getQueryEvents();
     }
 }

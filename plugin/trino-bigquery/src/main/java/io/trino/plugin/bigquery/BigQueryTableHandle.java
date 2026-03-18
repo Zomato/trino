@@ -13,146 +13,106 @@
  */
 package io.trino.plugin.bigquery;
 
-import com.fasterxml.jackson.annotation.JsonCreator;
-import com.fasterxml.jackson.annotation.JsonProperty;
-import com.google.cloud.bigquery.TableInfo;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.google.cloud.bigquery.RangePartitioning;
+import com.google.cloud.bigquery.StandardTableDefinition;
+import com.google.cloud.bigquery.TableDefinition;
+import com.google.cloud.bigquery.TimePartitioning;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorTableHandle;
-import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.predicate.TupleDomain;
 
 import java.util.List;
-import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalLong;
 
-import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkState;
 import static java.util.Objects.requireNonNull;
 
-public class BigQueryTableHandle
+public record BigQueryTableHandle(
+        BigQueryRelationHandle relationHandle,
+        TupleDomain<ColumnHandle> constraint,
+        Optional<List<BigQueryColumnHandle>> projectedColumns)
         implements ConnectorTableHandle
 {
-    private final SchemaTableName schemaTableName;
-    private final RemoteTableName remoteTableName;
-    private final String type;
-    private final TupleDomain<ColumnHandle> constraint;
-    private final Optional<List<ColumnHandle>> projectedColumns;
-    private final OptionalLong limit;
-
-    @JsonCreator
-    public BigQueryTableHandle(
-            @JsonProperty("schemaTableName") SchemaTableName schemaTableName,
-            @JsonProperty("remoteTableName") RemoteTableName remoteTableName,
-            @JsonProperty("type") String type,
-            @JsonProperty("constraint") TupleDomain<ColumnHandle> constraint,
-            @JsonProperty("projectedColumns") Optional<List<ColumnHandle>> projectedColumns,
-            @JsonProperty("limit") OptionalLong limit)
+    public BigQueryTableHandle
     {
-        this.schemaTableName = requireNonNull(schemaTableName, "schemaTableName is null");
-        this.remoteTableName = requireNonNull(remoteTableName, "remoteTableName is null");
-        this.type = requireNonNull(type, "type is null");
-        this.constraint = requireNonNull(constraint, "constraint is null");
-        this.projectedColumns = requireNonNull(projectedColumns, "projectedColumns is null");
-        this.limit = requireNonNull(limit, "limit is null");
+        requireNonNull(relationHandle, "relationHandle is null");
+        requireNonNull(constraint, "constraint is null");
+        requireNonNull(projectedColumns, "projectedColumns is null");
     }
 
-    public BigQueryTableHandle(SchemaTableName schemaTableName, RemoteTableName remoteTableName, TableInfo tableInfo)
+    @JsonIgnore
+    public BigQueryNamedRelationHandle getRequiredNamedRelation()
     {
-        this(
-                schemaTableName,
-                remoteTableName,
-                tableInfo.getDefinition().getType().toString(),
-                TupleDomain.all(),
-                Optional.empty(),
-                OptionalLong.empty());
+        checkState(isNamedRelation(), "The table handle does not represent a named relation: %s", this);
+        return (BigQueryNamedRelationHandle) relationHandle;
     }
 
-    @JsonProperty
-    public RemoteTableName getRemoteTableName()
+    @JsonIgnore
+    public BigQueryQueryRelationHandle getRequiredQueryRelation()
     {
-        return remoteTableName;
+        checkState(isQueryRelation(), "The table handle does not represent a query relation: %s", this);
+        return (BigQueryQueryRelationHandle) relationHandle;
     }
 
-    @JsonProperty
-    public SchemaTableName getSchemaTableName()
+    @JsonIgnore
+    public boolean isSynthetic()
     {
-        return schemaTableName;
+        return !isNamedRelation();
     }
 
-    @JsonProperty
-    public String getType()
+    @JsonIgnore
+    public boolean isNamedRelation()
     {
-        return type;
+        return relationHandle instanceof BigQueryNamedRelationHandle;
     }
 
-    @JsonProperty
-    public TupleDomain<ColumnHandle> getConstraint()
+    @JsonIgnore
+    public boolean isQueryRelation()
     {
-        return constraint;
+        return relationHandle instanceof BigQueryQueryRelationHandle;
     }
 
-    @JsonProperty
-    public Optional<List<ColumnHandle>> getProjectedColumns()
+    public BigQueryNamedRelationHandle asPlainTable()
     {
-        return projectedColumns;
-    }
-
-    @JsonProperty
-    public OptionalLong getLimit()
-    {
-        return limit;
-    }
-
-    @Override
-    public boolean equals(Object o)
-    {
-        if (this == o) {
-            return true;
-        }
-        if (o == null || getClass() != o.getClass()) {
-            return false;
-        }
-        BigQueryTableHandle that = (BigQueryTableHandle) o;
-        // NOTE remoteTableName is not compared here because two handles differing in only remoteTableName will create ambiguity
-        // TODO: Add tests for this (see TestJdbcTableHandle#testEquivalence for reference)
-        return Objects.equals(schemaTableName, that.schemaTableName) &&
-                Objects.equals(type, that.type) &&
-                Objects.equals(constraint, that.constraint) &&
-                Objects.equals(projectedColumns, that.projectedColumns) &&
-                Objects.equals(limit, that.limit);
-    }
-
-    @Override
-    public int hashCode()
-    {
-        return Objects.hash(schemaTableName, type, constraint, projectedColumns, limit);
-    }
-
-    @Override
-    public String toString()
-    {
-        return toStringHelper(this)
-                .add("remoteTableName", remoteTableName)
-                .add("schemaTableName", schemaTableName)
-                .add("type", type)
-                .add("constraint", constraint)
-                .add("projectedColumns", projectedColumns)
-                .add("limit", limit)
-                .toString();
+        checkState(!isSynthetic(), "The table handle does not represent a plain table: %s", this);
+        return getRequiredNamedRelation();
     }
 
     BigQueryTableHandle withConstraint(TupleDomain<ColumnHandle> newConstraint)
     {
-        return new BigQueryTableHandle(schemaTableName, remoteTableName, type, newConstraint, projectedColumns, limit);
+        return new BigQueryTableHandle(relationHandle, newConstraint, projectedColumns);
     }
 
-    BigQueryTableHandle withProjectedColumns(List<ColumnHandle> newProjectedColumns)
+    public BigQueryTableHandle withProjectedColumns(List<BigQueryColumnHandle> newProjectedColumns)
     {
-        return new BigQueryTableHandle(schemaTableName, remoteTableName, type, constraint, Optional.of(newProjectedColumns), limit);
+        return new BigQueryTableHandle(relationHandle, constraint, Optional.of(newProjectedColumns));
     }
 
-    BigQueryTableHandle withLimit(long newLimit)
+    public enum BigQueryPartitionType
     {
-        return new BigQueryTableHandle(schemaTableName, remoteTableName, type, constraint, projectedColumns, OptionalLong.of(newLimit));
+        TIME,
+        INGESTION,
+        RANGE,
+        /**/
+    }
+
+    public static Optional<BigQueryPartitionType> getPartitionType(TableDefinition definition)
+    {
+        if (definition instanceof StandardTableDefinition standardTableDefinition) {
+            RangePartitioning rangePartition = standardTableDefinition.getRangePartitioning();
+            if (rangePartition != null) {
+                return Optional.of(BigQueryPartitionType.RANGE);
+            }
+
+            TimePartitioning timePartition = standardTableDefinition.getTimePartitioning();
+            if (timePartition != null) {
+                if (timePartition.getField() != null) {
+                    return Optional.of(BigQueryPartitionType.TIME);
+                }
+                return Optional.of(BigQueryPartitionType.INGESTION);
+            }
+        }
+        return Optional.empty();
     }
 }

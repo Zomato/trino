@@ -28,11 +28,11 @@ import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeUtils;
 import io.trino.spi.type.VarcharType;
+import org.apache.accumulo.core.client.AccumuloClient;
 import org.apache.accumulo.core.client.AccumuloException;
 import org.apache.accumulo.core.client.AccumuloSecurityException;
 import org.apache.accumulo.core.client.BatchWriter;
 import org.apache.accumulo.core.client.BatchWriterConfig;
-import org.apache.accumulo.core.client.Connector;
 import org.apache.accumulo.core.client.MutationsRejectedException;
 import org.apache.accumulo.core.client.TableNotFoundException;
 import org.apache.accumulo.core.data.Mutation;
@@ -56,7 +56,7 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.TimeType.TIME;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
@@ -83,7 +83,7 @@ public class AccumuloPageSink
     private long numRows;
 
     public AccumuloPageSink(
-            Connector connector,
+            AccumuloClient client,
             AccumuloTable table,
             String username)
     {
@@ -92,29 +92,24 @@ public class AccumuloPageSink
         this.columns = table.getColumns();
 
         // Fetch the row ID ordinal, throwing an exception if not found for safety
-        Optional<Integer> ordinal = columns.stream()
-                .filter(columnHandle -> columnHandle.getName().equals(table.getRowId()))
-                .map(AccumuloColumnHandle::getOrdinal)
-                .findAny();
-
-        if (ordinal.isEmpty()) {
-            throw new TrinoException(FUNCTION_IMPLEMENTATION_ERROR, "Row ID ordinal not found");
-        }
-
-        this.rowIdOrdinal = ordinal.get();
+        this.rowIdOrdinal = columns.stream()
+                .filter(columnHandle -> columnHandle.name().equals(table.getRowId()))
+                .map(AccumuloColumnHandle::ordinal)
+                .findAny()
+                .orElseThrow(() -> new TrinoException(FUNCTION_IMPLEMENTATION_ERROR, "Row ID ordinal not found"));
         this.serializer = table.getSerializerInstance();
 
         try {
             // Create a BatchWriter to the Accumulo table
             BatchWriterConfig conf = new BatchWriterConfig();
-            writer = connector.createBatchWriter(table.getFullTableName(), conf);
+            writer = client.createBatchWriter(table.getFullTableName(), conf);
 
             // If the table is indexed, create an instance of an Indexer, else empty
             if (table.isIndexed()) {
                 indexer = Optional.of(
                         new Indexer(
-                                connector,
-                                connector.securityOperations().getUserAuthorizations(username),
+                                client,
+                                client.securityOperations().getUserAuthorizations(username),
                                 table,
                                 conf));
             }
@@ -157,17 +152,17 @@ public class AccumuloPageSink
         mutation.put(ROW_ID_COLUMN, ROW_ID_COLUMN, new Value(value.copyBytes()));
         for (AccumuloColumnHandle columnHandle : columns) {
             // Skip the row ID ordinal
-            if (columnHandle.getOrdinal() == rowIdOrdinal) {
+            if (columnHandle.ordinal() == rowIdOrdinal) {
                 continue;
             }
 
             // If the value of the field is not null
-            if (!row.getField(columnHandle.getOrdinal()).isNull()) {
+            if (!row.getField(columnHandle.ordinal()).isNull()) {
                 // Serialize the value to the text
-                setText(row.getField(columnHandle.getOrdinal()), value, serializer);
+                setText(row.getField(columnHandle.ordinal()), value, serializer);
 
                 // And add the bytes to the Mutation
-                mutation.put(columnHandle.getFamily().get(), columnHandle.getQualifier().get(), new Value(value.copyBytes()));
+                mutation.put(columnHandle.family().get(), columnHandle.qualifier().get(), new Value(value.copyBytes()));
             }
         }
 
@@ -205,7 +200,7 @@ public class AccumuloPageSink
             else if (type.equals(SMALLINT)) {
                 serializer.setShort(value, field.getShort());
             }
-            else if (type.equals(TIME)) {
+            else if (type.equals(TIME_MILLIS)) {
                 serializer.setTime(value, field.getTime());
             }
             else if (type.equals(TINYINT)) {
@@ -235,7 +230,7 @@ public class AccumuloPageSink
             // For each channel within the page, i.e. column
             for (int channel = 0; channel < page.getChannelCount(); ++channel) {
                 // Get the type for this channel
-                Type type = columns.get(channel).getType();
+                Type type = columns.get(channel).type();
 
                 // Read the value from the page and append the field to the row
                 row.addField(TypeUtils.readNativeValue(type, page.getBlock(channel), position), type);

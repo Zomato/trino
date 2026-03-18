@@ -20,9 +20,9 @@ import io.trino.spi.connector.SortOrder;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.tree.QualifiedName;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
 
@@ -44,7 +44,7 @@ public class TestPushdownLimitIntoWindow
 
     private void assertLimitAboveWindow(String rankingFunctionName)
     {
-        ResolvedFunction ranking = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of(rankingFunctionName), fromTypes());
+        ResolvedFunction ranking = tester().getMetadata().resolveBuiltinFunction(rankingFunctionName, fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -55,7 +55,7 @@ public class TestPushdownLimitIntoWindow
                     return p.limit(
                             3,
                             p.window(
-                                    new WindowNode.Specification(ImmutableList.of(a), Optional.of(orderingScheme)),
+                                    new DataOrganizationSpecification(ImmutableList.of(a), Optional.of(orderingScheme)),
                                     ImmutableMap.of(rowNumberSymbol, newWindowNodeFunction(ranking, a)),
                                     p.values(a)));
                 })
@@ -73,7 +73,7 @@ public class TestPushdownLimitIntoWindow
     @Test
     public void testConvertToTopNRowNumber()
     {
-        ResolvedFunction ranking = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of("row_number"), fromTypes());
+        ResolvedFunction ranking = tester().getMetadata().resolveBuiltinFunction("row_number", fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -82,7 +82,7 @@ public class TestPushdownLimitIntoWindow
                             ImmutableList.of(a),
                             ImmutableMap.of(a, SortOrder.ASC_NULLS_FIRST));
                     return p.limit(3, p.window(
-                            new WindowNode.Specification(ImmutableList.of(), Optional.of(orderingScheme)),
+                            new DataOrganizationSpecification(ImmutableList.of(), Optional.of(orderingScheme)),
                             ImmutableMap.of(rowNumberSymbol, newWindowNodeFunction(ranking, a)),
                             p.values(a)));
                 })
@@ -101,7 +101,7 @@ public class TestPushdownLimitIntoWindow
     {
         // We can push Limit with pre-sorted inputs into WindowNode if ordering scheme is satisfied
         // We don't do it currently to avoid relying on LocalProperties outside of AddExchanges/AddLocalExchanges
-        ResolvedFunction ranking = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of("row_number"), fromTypes());
+        ResolvedFunction ranking = tester().getMetadata().resolveBuiltinFunction("row_number", fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -114,7 +114,7 @@ public class TestPushdownLimitIntoWindow
                             false,
                             ImmutableList.of(a),
                             p.window(
-                                    new WindowNode.Specification(ImmutableList.of(), Optional.of(orderingScheme)),
+                                    new DataOrganizationSpecification(ImmutableList.of(), Optional.of(orderingScheme)),
                                     ImmutableMap.of(rowNumberSymbol, newWindowNodeFunction(ranking, a)),
                                     p.values(a)));
                 })
@@ -130,7 +130,7 @@ public class TestPushdownLimitIntoWindow
 
     private void assertZeroLimit(String rankingFunctionName)
     {
-        ResolvedFunction ranking = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of(rankingFunctionName), fromTypes());
+        ResolvedFunction ranking = tester().getMetadata().resolveBuiltinFunction(rankingFunctionName, fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -141,7 +141,7 @@ public class TestPushdownLimitIntoWindow
                     return p.limit(
                             0,
                             p.window(
-                                    new WindowNode.Specification(ImmutableList.of(a), Optional.of(orderingScheme)),
+                                    new DataOrganizationSpecification(ImmutableList.of(a), Optional.of(orderingScheme)),
                                     ImmutableMap.of(rowNumberSymbol, newWindowNodeFunction(ranking, a)),
                                     p.values(a)));
                 })
@@ -157,7 +157,7 @@ public class TestPushdownLimitIntoWindow
 
     private void assertWindowNotOrdered(String rankingFunctionName)
     {
-        ResolvedFunction ranking = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of(rankingFunctionName), fromTypes());
+        ResolvedFunction ranking = tester().getMetadata().resolveBuiltinFunction(rankingFunctionName, fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -165,7 +165,7 @@ public class TestPushdownLimitIntoWindow
                     return p.limit(
                             3,
                             p.window(
-                                    new WindowNode.Specification(ImmutableList.of(a), Optional.empty()),
+                                    new DataOrganizationSpecification(ImmutableList.of(a), Optional.empty()),
                                     ImmutableMap.of(rowNumberSymbol, newWindowNodeFunction(ranking, a)),
                                     p.values(a)));
                 })
@@ -175,8 +175,8 @@ public class TestPushdownLimitIntoWindow
     @Test
     public void testMultipleWindowFunctions()
     {
-        ResolvedFunction rowNumberFunction = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of("row_number"), fromTypes());
-        ResolvedFunction rankFunction = tester().getMetadata().resolveFunction(tester().getSession(), QualifiedName.of("rank"), fromTypes());
+        ResolvedFunction rowNumberFunction = tester().getMetadata().resolveBuiltinFunction("row_number", fromTypes());
+        ResolvedFunction rankFunction = tester().getMetadata().resolveBuiltinFunction("rank", fromTypes());
         tester().assertThat(new PushdownLimitIntoWindow())
                 .on(p -> {
                     Symbol a = p.symbol("a");
@@ -185,7 +185,7 @@ public class TestPushdownLimitIntoWindow
                     return p.limit(
                             3,
                             p.window(
-                                    new WindowNode.Specification(ImmutableList.of(a), Optional.empty()),
+                                    new DataOrganizationSpecification(ImmutableList.of(a), Optional.empty()),
                                     ImmutableMap.of(
                                             rowNumberSymbol,
                                             newWindowNodeFunction(rowNumberFunction, a),

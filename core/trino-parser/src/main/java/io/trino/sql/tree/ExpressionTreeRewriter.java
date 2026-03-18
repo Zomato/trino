@@ -136,10 +136,10 @@ public final class ExpressionTreeRewriter<C>
         }
 
         @Override
-        protected Expression visitArrayConstructor(ArrayConstructor node, Context<C> context)
+        protected Expression visitArray(Array node, Context<C> context)
         {
             if (!context.isDefaultRewrite()) {
-                Expression result = rewriter.rewriteArrayConstructor(node, context.get(), ExpressionTreeRewriter.this);
+                Expression result = rewriter.rewriteArray(node, context.get(), ExpressionTreeRewriter.this);
                 if (result != null) {
                     return result;
                 }
@@ -148,7 +148,7 @@ public final class ExpressionTreeRewriter<C>
             List<Expression> values = rewrite(node.getValues(), context);
 
             if (!sameElements(node.getValues(), values)) {
-                return new ArrayConstructor(values);
+                return new Array(values);
             }
 
             return node;
@@ -492,14 +492,22 @@ public final class ExpressionTreeRewriter<C>
 
             List<Expression> arguments = rewrite(node.getArguments(), context);
 
+            Optional<OrderBy> orderBy = node.getOrderBy();
+            if (orderBy.isPresent()) {
+                OrderBy rewrittenOrderBy = rewriteOrderBy(orderBy.get(), context);
+                if (rewrittenOrderBy != orderBy.get()) {
+                    orderBy = Optional.of(rewrittenOrderBy);
+                }
+            }
+
             if (!sameElements(node.getArguments(), arguments) || !sameElements(window, node.getWindow())
-                    || !sameElements(filter, node.getFilter())) {
+                    || !sameElements(filter, node.getFilter()) || !sameElements(orderBy, node.getOrderBy())) {
                 return new FunctionCall(
                         node.getLocation(),
                         node.getName(),
                         window,
                         filter,
-                        node.getOrderBy().map(orderBy -> rewriteOrderBy(orderBy, context)),
+                        orderBy,
                         node.isDistinct(),
                         node.getNullTreatment(),
                         node.getProcessingMode(),
@@ -536,8 +544,7 @@ public final class ExpressionTreeRewriter<C>
 
         private Window rewriteWindow(Window window, Context<C> context)
         {
-            if (window instanceof WindowReference) {
-                WindowReference windowReference = (WindowReference) window;
+            if (window instanceof WindowReference windowReference) {
                 Identifier rewrittenName = rewrite(windowReference.getName(), context.get());
                 if (windowReference.getName() != rewrittenName) {
                     return new WindowReference(rewrittenName);
@@ -644,32 +651,17 @@ public final class ExpressionTreeRewriter<C>
                 }
             }
 
+            List<LambdaArgumentDeclaration> arguments = node.getArguments().stream()
+                    .map(LambdaArgumentDeclaration::getName)
+                    .map(expression -> rewrite(expression, context.get()))
+                    .map(LambdaArgumentDeclaration::new)
+                    .collect(toImmutableList());
+
             Expression body = rewrite(node.getBody(), context.get());
             if (body != node.getBody()) {
-                return new LambdaExpression(node.getArguments(), body);
+                return new LambdaExpression(arguments, body);
             }
 
-            return node;
-        }
-
-        @Override
-        protected Expression visitBindExpression(BindExpression node, Context<C> context)
-        {
-            if (!context.isDefaultRewrite()) {
-                Expression result = rewriter.rewriteBindExpression(node, context.get(), ExpressionTreeRewriter.this);
-                if (result != null) {
-                    return result;
-                }
-            }
-
-            List<Expression> values = node.getValues().stream()
-                    .map(value -> rewrite(value, context.get()))
-                    .collect(toImmutableList());
-            Expression function = rewrite(node.getFunction(), context.get());
-
-            if (!sameElements(values, node.getValues()) || (function != node.getFunction())) {
-                return new BindExpression(values, function);
-            }
             return node;
         }
 
@@ -819,7 +811,10 @@ public final class ExpressionTreeRewriter<C>
 
             Expression base = rewrite(node.getBase(), context.get());
             if (base != node.getBase()) {
-                return new DereferenceExpression(base, node.getField());
+                if (node.getField().isPresent()) {
+                    return new DereferenceExpression(base, node.getField().get());
+                }
+                return new DereferenceExpression((Identifier) base);
             }
 
             return node;
@@ -845,10 +840,62 @@ public final class ExpressionTreeRewriter<C>
         }
 
         @Override
+        protected Expression visitCurrentDate(CurrentDate node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteCurrentDate(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            return node;
+        }
+
+        @Override
         protected Expression visitCurrentTime(CurrentTime node, Context<C> context)
         {
             if (!context.isDefaultRewrite()) {
                 Expression result = rewriter.rewriteCurrentTime(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitCurrentTimestamp(CurrentTimestamp node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteCurrentTimestamp(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitLocalTimestamp(LocalTimestamp node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteLocalTimestamp(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitLocalTime(LocalTime node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteLocalTime(node, context.get(), ExpressionTreeRewriter.this);
                 if (result != null) {
                     return result;
                 }
@@ -871,7 +918,7 @@ public final class ExpressionTreeRewriter<C>
             DataType type = rewrite(node.getType(), context.get());
 
             if (node.getExpression() != expression || node.getType() != type) {
-                return new Cast(expression, type, node.isSafe(), node.isTypeOnly());
+                return new Cast(expression, type, node.isSafe());
             }
 
             return node;
@@ -938,8 +985,7 @@ public final class ExpressionTreeRewriter<C>
                 if (argument instanceof NumericParameter) {
                     arguments.add(argument);
                 }
-                else if (argument instanceof TypeParameter) {
-                    TypeParameter parameter = (TypeParameter) argument;
+                else if (argument instanceof TypeParameter parameter) {
                     DataType value = (DataType) process(parameter.getValue(), context);
 
                     if (value != parameter.getValue()) {
@@ -991,19 +1037,6 @@ public final class ExpressionTreeRewriter<C>
         {
             if (!context.isDefaultRewrite()) {
                 Expression result = rewriter.rewriteFieldReference(node, context.get(), ExpressionTreeRewriter.this);
-                if (result != null) {
-                    return result;
-                }
-            }
-
-            return node;
-        }
-
-        @Override
-        protected Expression visitSymbolReference(SymbolReference node, Context<C> context)
-        {
-            if (!context.isDefaultRewrite()) {
-                Expression result = rewriter.rewriteSymbolReference(node, context.get(), ExpressionTreeRewriter.this);
                 if (result != null) {
                     return result;
                 }
@@ -1098,6 +1131,30 @@ public final class ExpressionTreeRewriter<C>
         }
 
         @Override
+        protected Expression visitTrim(Trim node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteTrim(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            ImmutableList.Builder<Expression> expressions = ImmutableList.builder();
+            expressions.add(node.getTrimSource());
+            node.getTrimCharacter().ifPresent(expressions::add);
+
+            Expression trimSource = rewrite(node.getTrimSource(), context.get());
+            Optional<Expression> trimChar = node.getTrimCharacter().isPresent() ? Optional.of(rewrite(node.getTrimCharacter().get(), context.get())) : Optional.empty();
+
+            if (trimSource != node.getTrimSource() || !sameElements(trimChar, node.getTrimCharacter())) {
+                return new Trim(node.getSpecification(), trimSource, trimChar);
+            }
+
+            return node;
+        }
+
+        @Override
         protected Expression visitFormat(Format node, Context<C> context)
         {
             if (!context.isDefaultRewrite()) {
@@ -1116,21 +1173,167 @@ public final class ExpressionTreeRewriter<C>
         }
 
         @Override
-        protected Expression visitLabelDereference(LabelDereference node, Context<C> context)
+        protected Expression visitJsonExists(JsonExists node, Context<C> context)
         {
             if (!context.isDefaultRewrite()) {
-                Expression result = rewriter.rewriteLabelDereference(node, context.get(), ExpressionTreeRewriter.this);
+                Expression result = rewriter.rewriteJsonExists(node, context.get(), ExpressionTreeRewriter.this);
                 if (result != null) {
                     return result;
                 }
             }
 
-            SymbolReference reference = rewrite(node.getReference(), context.get());
-            if (node.getReference() != reference) {
-                return new LabelDereference(node.getLabel(), reference);
+            JsonPathInvocation jsonPathInvocation = rewriteJsonPathInvocation(node.getJsonPathInvocation(), context);
+
+            if (node.getJsonPathInvocation() != jsonPathInvocation) {
+                return new JsonExists(node.getLocation(), jsonPathInvocation, node.getErrorBehavior());
             }
 
             return node;
+        }
+
+        @Override
+        protected Expression visitJsonValue(JsonValue node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteJsonValue(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            JsonPathInvocation jsonPathInvocation = rewriteJsonPathInvocation(node.getJsonPathInvocation(), context);
+
+            Optional<Expression> emptyDefault = node.getEmptyDefault().map(expression -> rewrite(expression, context.get()));
+            Optional<Expression> errorDefault = node.getErrorDefault().map(expression -> rewrite(expression, context.get()));
+
+            if (node.getJsonPathInvocation() != jsonPathInvocation ||
+                    !sameElements(node.getEmptyDefault(), emptyDefault) ||
+                    !sameElements(node.getErrorDefault(), errorDefault)) {
+                return new JsonValue(
+                        node.getLocation(),
+                        jsonPathInvocation,
+                        node.getReturnedType(),
+                        node.getEmptyBehavior(),
+                        emptyDefault,
+                        node.getErrorBehavior(),
+                        errorDefault);
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitJsonQuery(JsonQuery node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteJsonQuery(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            JsonPathInvocation jsonPathInvocation = rewriteJsonPathInvocation(node.getJsonPathInvocation(), context);
+
+            if (node.getJsonPathInvocation() != jsonPathInvocation) {
+                return new JsonQuery(
+                        node.getLocation(),
+                        jsonPathInvocation,
+                        node.getReturnedType(),
+                        node.getOutputFormat(),
+                        node.getWrapperBehavior(),
+                        node.getQuotesBehavior(),
+                        node.getEmptyBehavior(),
+                        node.getErrorBehavior());
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitJsonObject(JsonObject node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteJsonObject(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            List<JsonObjectMember> members = node.getMembers().stream()
+                    .map(member -> {
+                        Expression key = rewrite(member.getKey(), context.get());
+                        Expression value = rewrite(member.getValue(), context.get());
+                        if (member.getKey() == key && member.getValue() == value) {
+                            return member;
+                        }
+                        return new JsonObjectMember(key, value, member.getFormat());
+                    })
+                    .collect(toImmutableList());
+
+            if (!sameElements(node.getMembers(), members)) {
+                return new JsonObject(
+                        node.getLocation(),
+                        members,
+                        node.isNullOnNull(),
+                        node.isUniqueKeys(),
+                        node.getReturnedType(),
+                        node.getOutputFormat());
+            }
+
+            return node;
+        }
+
+        @Override
+        protected Expression visitJsonArray(JsonArray node, Context<C> context)
+        {
+            if (!context.isDefaultRewrite()) {
+                Expression result = rewriter.rewriteJsonArray(node, context.get(), ExpressionTreeRewriter.this);
+                if (result != null) {
+                    return result;
+                }
+            }
+
+            List<JsonArrayElement> elements = node.getElements().stream()
+                    .map(element -> {
+                        Expression value = rewrite(element.getValue(), context.get());
+                        if (element.getValue() == value) {
+                            return element;
+                        }
+                        return new JsonArrayElement(value, element.getFormat());
+                    })
+                    .collect(toImmutableList());
+
+            if (!sameElements(node.getElements(), elements)) {
+                return new JsonArray(
+                        node.getLocation(),
+                        elements,
+                        node.isNullOnNull(),
+                        node.getReturnedType(),
+                        node.getOutputFormat());
+            }
+
+            return node;
+        }
+
+        private JsonPathInvocation rewriteJsonPathInvocation(JsonPathInvocation pathInvocation, Context<C> context)
+        {
+            Expression inputExpression = rewrite(pathInvocation.getInputExpression(), context.get());
+
+            List<JsonPathParameter> pathParameters = pathInvocation.getPathParameters().stream()
+                    .map(pathParameter -> {
+                        Expression expression = rewrite(pathParameter.getParameter(), context.get());
+                        if (pathParameter.getParameter() != expression) {
+                            return new JsonPathParameter(pathParameter.getLocation(), pathParameter.getName(), expression, pathParameter.getFormat());
+                        }
+                        return pathParameter;
+                    })
+                    .collect(toImmutableList());
+
+            if (pathInvocation.getInputExpression() != inputExpression || !sameElements(pathInvocation.getPathParameters(), pathParameters)) {
+                return new JsonPathInvocation(pathInvocation.getLocation(), inputExpression, pathInvocation.getInputFormat(), pathInvocation.getJsonPath(), pathInvocation.getPathName(), pathParameters);
+            }
+
+            return pathInvocation;
         }
     }
 

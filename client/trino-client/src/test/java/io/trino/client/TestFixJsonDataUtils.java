@@ -18,7 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeSignature;
 import io.trino.spi.type.TypeSignatureParameter;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.util.Base64;
 import java.util.List;
@@ -41,15 +41,15 @@ import static io.trino.spi.type.StandardTypes.INTERVAL_YEAR_TO_MONTH;
 import static io.trino.spi.type.StandardTypes.IPADDRESS;
 import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.StandardTypes.UUID;
-import static io.trino.spi.type.TimeType.TIME;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
-import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_WITH_TIME_ZONE;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeSignature.arrayType;
 import static io.trino.spi.type.TypeSignature.mapType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestFixJsonDataUtils
 {
@@ -68,9 +68,9 @@ public class TestFixJsonDataUtils
         assertQueryResult(new TypeSignature(INTERVAL_DAY_TO_SECOND), "INTERVAL '2' DAY", "INTERVAL '2' DAY");
         assertQueryResult(new TypeSignature(INTERVAL_YEAR_TO_MONTH), "INTERVAL '3' MONTH", "INTERVAL '3' MONTH");
         assertQueryResult(TIMESTAMP_MILLIS.getTypeSignature(), "2001-08-22 03:04:05.321", "2001-08-22 03:04:05.321");
-        assertQueryResult(TIMESTAMP_WITH_TIME_ZONE.getTypeSignature(), "2001-08-22 03:04:05.321 America/Los_Angeles", "2001-08-22 03:04:05.321 America/Los_Angeles");
-        assertQueryResult(TIME.getTypeSignature(), "01:02:03.456", "01:02:03.456");
-        assertQueryResult(TIMESTAMP_WITH_TIME_ZONE.getTypeSignature(), "01:02:03.456 America/Los_Angeles", "01:02:03.456 America/Los_Angeles");
+        assertQueryResult(TIMESTAMP_TZ_MILLIS.getTypeSignature(), "2001-08-22 03:04:05.321 America/Los_Angeles", "2001-08-22 03:04:05.321 America/Los_Angeles");
+        assertQueryResult(TIME_MILLIS.getTypeSignature(), "01:02:03.456", "01:02:03.456");
+        assertQueryResult(TIMESTAMP_TZ_MILLIS.getTypeSignature(), "01:02:03.456 America/Los_Angeles", "01:02:03.456 America/Los_Angeles");
         assertQueryResult(VARBINARY.getTypeSignature(), "garbage", Base64.getDecoder().decode("garbage"));
         assertQueryResult(VARCHAR.getTypeSignature(), "teststring", "teststring");
         assertQueryResult(createCharType(3).getTypeSignature(), "abc", "abc");
@@ -100,9 +100,9 @@ public class TestFixJsonDataUtils
         List<List<Object>> rows = newArrayList(fixData(
                 ImmutableList.of(new Column("test", type.toString(), toClientTypeSignature(type))),
                 ImmutableList.of(ImmutableList.of(data))));
-        assertEquals(rows.size(), 1);
-        assertEquals(rows.get(0).size(), 1);
-        assertEquals(rows.get(0).get(0), expected);
+        assertThat(rows.size()).isEqualTo(1);
+        assertThat(rows.get(0).size()).isEqualTo(1);
+        assertThat(rows.get(0).get(0)).isEqualTo(expected);
     }
 
     private static ClientTypeSignature toClientTypeSignature(TypeSignature signature)

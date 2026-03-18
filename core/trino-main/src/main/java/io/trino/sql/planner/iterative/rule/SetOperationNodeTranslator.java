@@ -21,22 +21,20 @@ import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.SetOperationNode;
 import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.planner.plan.WindowNode.Specification;
-import io.trino.sql.tree.Cast;
-import io.trino.sql.tree.Expression;
-import io.trino.sql.tree.NullLiteral;
-import io.trino.sql.tree.QualifiedName;
-import io.trino.sql.tree.SymbolReference;
 
 import java.util.List;
 import java.util.Map;
@@ -48,12 +46,12 @@ import static com.google.common.collect.Iterables.concat;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.analyzer.TypeSignatureProvider.fromTypes;
-import static io.trino.sql.analyzer.TypeSignatureTranslator.toSqlType;
+import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
-import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
-import static io.trino.sql.tree.FrameBound.Type.UNBOUNDED_FOLLOWING;
-import static io.trino.sql.tree.FrameBound.Type.UNBOUNDED_PRECEDING;
-import static io.trino.sql.tree.WindowFrame.Type.ROWS;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static java.util.Objects.requireNonNull;
 
 public class SetOperationNodeTranslator
@@ -63,15 +61,6 @@ public class SetOperationNodeTranslator
     private final PlanNodeIdAllocator idAllocator;
     private final ResolvedFunction countFunction;
     private final ResolvedFunction rowNumberFunction;
-
-    public SetOperationNodeTranslator(Session session, Metadata metadata, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator)
-    {
-        this.symbolAllocator = requireNonNull(symbolAllocator, "SymbolAllocator is null");
-        this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
-        requireNonNull(metadata, "metadata is null");
-        this.countFunction = metadata.resolveFunction(session, QualifiedName.of("count"), fromTypes(BOOLEAN));
-        this.rowNumberFunction = metadata.resolveFunction(session, QualifiedName.of("row_number"), ImmutableList.of());
-    }
 
     public TranslationResult makeSetContainmentPlanForDistinct(SetOperationNode node)
     {
@@ -90,6 +79,15 @@ public class SetOperationNodeTranslator
         AggregationNode aggregation = computeCounts(union, outputs, markers, aggregationOutputs);
 
         return new TranslationResult(aggregation, aggregationOutputs);
+    }
+
+    public SetOperationNodeTranslator(Session session, Metadata metadata, SymbolAllocator symbolAllocator, PlanNodeIdAllocator idAllocator)
+    {
+        this.symbolAllocator = requireNonNull(symbolAllocator, "SymbolAllocator is null");
+        this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
+        requireNonNull(metadata, "metadata is null");
+        this.countFunction = metadata.resolveBuiltinFunction("count", fromTypes(BOOLEAN));
+        this.rowNumberFunction = metadata.resolveBuiltinFunction("row_number", ImmutableList.of());
     }
 
     public TranslationResult makeSetContainmentPlanForAll(SetOperationNode node)
@@ -135,19 +133,19 @@ public class SetOperationNodeTranslator
         return result.build();
     }
 
-    private static PlanNode appendMarkers(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, PlanNode source, int markerIndex, List<Symbol> markers, Map<Symbol, SymbolReference> projections)
+    private static PlanNode appendMarkers(PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, PlanNode source, int markerIndex, List<Symbol> markers, Map<Symbol, Reference> projections)
     {
         Assignments.Builder assignments = Assignments.builder();
         // add existing intersect symbols to projection
-        for (Map.Entry<Symbol, SymbolReference> entry : projections.entrySet()) {
-            Symbol symbol = symbolAllocator.newSymbol(entry.getKey().getName(), symbolAllocator.getTypes().get(entry.getKey()));
+        for (Map.Entry<Symbol, Reference> entry : projections.entrySet()) {
+            Symbol symbol = symbolAllocator.newSymbol(entry.getKey().name(), entry.getKey().type());
             assignments.put(symbol, entry.getValue());
         }
 
         // add extra marker fields to the projection
         for (int i = 0; i < markers.size(); ++i) {
-            Expression expression = (i == markerIndex) ? TRUE_LITERAL : new Cast(new NullLiteral(), toSqlType(BOOLEAN));
-            assignments.put(symbolAllocator.newSymbol(markers.get(i).getName(), BOOLEAN), expression);
+            Expression expression = (i == markerIndex) ? TRUE : new Constant(BOOLEAN, null);
+            assignments.put(symbolAllocator.newSymbol(markers.get(i).name(), BOOLEAN), expression);
         }
 
         return new ProjectNode(idAllocator.getNextId(), source, assignments.build());
@@ -180,20 +178,16 @@ public class SetOperationNodeTranslator
                     Optional.empty()));
         }
 
-        return new AggregationNode(idAllocator.getNextId(),
+        return singleAggregation(idAllocator.getNextId(),
                 sourceNode,
-                aggregations.build(),
-                singleGroupingSet(originalColumns),
-                ImmutableList.of(),
-                AggregationNode.Step.SINGLE,
-                Optional.empty(),
-                Optional.empty());
+                aggregations.buildOrThrow(),
+                singleGroupingSet(originalColumns));
     }
 
     private WindowNode appendCounts(UnionNode sourceNode, List<Symbol> originalColumns, List<Symbol> markers, List<Symbol> countOutputs, Symbol rowNumberSymbol)
     {
         ImmutableMap.Builder<Symbol, WindowNode.Function> functions = ImmutableMap.builder();
-        WindowNode.Frame defaultFrame = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        WindowNode.Frame defaultFrame = new WindowNode.Frame(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty());
 
         for (int i = 0; i < markers.size(); i++) {
             Symbol output = countOutputs.get(i);
@@ -213,8 +207,8 @@ public class SetOperationNodeTranslator
         return new WindowNode(
                 idAllocator.getNextId(),
                 sourceNode,
-                new Specification(originalColumns, Optional.empty()),
-                functions.build(),
+                new DataOrganizationSpecification(originalColumns, Optional.empty()),
+                functions.buildOrThrow(),
                 Optional.empty(),
                 ImmutableSet.of(),
                 0);

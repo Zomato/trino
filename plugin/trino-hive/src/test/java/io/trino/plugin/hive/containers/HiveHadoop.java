@@ -16,10 +16,13 @@ package io.trino.plugin.hive.containers;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.net.HostAndPort;
+import io.airlift.log.Logger;
 import io.trino.testing.TestingProperties;
 import io.trino.testing.containers.BaseTestContainer;
+import io.trino.testing.containers.PrintingLogConsumer;
 import org.testcontainers.containers.Network;
 
+import java.net.URI;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -27,13 +30,12 @@ import java.util.Set;
 public class HiveHadoop
         extends BaseTestContainer
 {
-    public static final String DEFAULT_IMAGE = "ghcr.io/trinodb/testing/hdp2.6-hive:" + TestingProperties.INSTANCE.getDockerImagesVersion();
-    public static final String HIVE3_IMAGE = "ghcr.io/trinodb/testing/hdp3.1-hive:" + TestingProperties.INSTANCE.getDockerImagesVersion();
+    private static final Logger log = Logger.get(HiveHadoop.class);
+
+    public static final String HIVE3_IMAGE = "ghcr.io/trinodb/testing/hdp3.1-hive:" + TestingProperties.getDockerImagesVersion();
 
     public static final String HOST_NAME = "hadoop-master";
 
-    public static final int PROXY_PORT = 1180;
-    public static final int HIVE_SERVER_PORT = 10000;
     public static final int HIVE_METASTORE_PORT = 9083;
 
     public static Builder builder()
@@ -65,26 +67,35 @@ public class HiveHadoop
     {
         super.setupContainer();
         String runCmd = "/usr/local/hadoop-run.sh";
-        copyFileToContainer("containers/hive_hadoop/hadoop-run.sh", runCmd);
+        copyResourceToContainer("containers/hive_hadoop/hadoop-run.sh", runCmd);
         withRunCommand(
                 ImmutableList.of(
                         "/bin/bash",
                         runCmd));
+        withLogConsumer(new PrintingLogConsumer("Hadoop"));
     }
 
-    public HostAndPort getMappedHdfsSocksProxy()
+    @Override
+    public void start()
     {
-        return getMappedHostAndPortForExposedPort(PROXY_PORT);
+        super.start();
+        log.info("Hive container started with addresses for metastore: %s", getHiveMetastoreEndpoint());
     }
 
-    public HostAndPort getHiveServerEndpoint()
+    public String runOnHive(String query)
     {
-        return getMappedHostAndPortForExposedPort(HIVE_SERVER_PORT);
+        return executeInContainerFailOnError("beeline", "-u", "jdbc:hive2://localhost:10000/default", "-n", "hive", "-e", query);
     }
 
-    public HostAndPort getHiveMetastoreEndpoint()
+    public String runOnMetastore(String query)
     {
-        return getMappedHostAndPortForExposedPort(HIVE_METASTORE_PORT);
+        return executeInContainerFailOnError("mysql", "-D", "metastore", "-uroot", "-proot", "--batch", "--column-names=false", "-e", query).replaceAll("\n$", "");
+    }
+
+    public URI getHiveMetastoreEndpoint()
+    {
+        HostAndPort address = getMappedHostAndPortForExposedPort(HIVE_METASTORE_PORT);
+        return URI.create("thrift://" + address.getHost() + ":" + address.getPort());
     }
 
     public static class Builder
@@ -92,12 +103,9 @@ public class HiveHadoop
     {
         private Builder()
         {
-            this.image = DEFAULT_IMAGE;
+            this.image = HIVE3_IMAGE;
             this.hostName = HOST_NAME;
-            this.exposePorts =
-                    ImmutableSet.of(
-                            HIVE_METASTORE_PORT,
-                            PROXY_PORT);
+            this.exposePorts = ImmutableSet.of(HIVE_METASTORE_PORT);
         }
 
         @Override

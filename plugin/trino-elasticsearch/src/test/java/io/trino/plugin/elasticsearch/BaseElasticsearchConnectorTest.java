@@ -16,8 +16,7 @@ package io.trino.plugin.elasticsearch;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.BaseEncoding;
-import com.google.common.net.HostAndPort;
+import io.trino.Session;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.planner.plan.LimitNode;
 import io.trino.testing.AbstractTestQueries;
@@ -25,92 +24,90 @@ import io.trino.testing.BaseConnectorTest;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
-import io.trino.tpch.TpchTable;
-import org.apache.http.HttpHost;
-import org.apache.http.entity.ContentType;
-import org.apache.http.nio.entity.NStringEntity;
-import org.elasticsearch.client.RestClient;
+import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RestHighLevelClient;
 import org.intellij.lang.annotations.Language;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
-import static io.trino.plugin.elasticsearch.ElasticsearchQueryRunner.createElasticsearchQueryRunner;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.MaterializedResult.resultBuilder;
-import static io.trino.testing.assertions.Assert.assertEquals;
-import static io.trino.testing.sql.TestTable.randomTableSuffix;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
+@TestInstance(PER_CLASS)
 public abstract class BaseElasticsearchConnectorTest
         extends BaseConnectorTest
 {
-    private final String image;
-    private ElasticsearchServer elasticsearch;
-    protected RestHighLevelClient client;
+    private ElasticsearchServer server;
+    private RestHighLevelClient client;
 
-    BaseElasticsearchConnectorTest(String image)
+    BaseElasticsearchConnectorTest(ElasticsearchServer server)
     {
-        this.image = image;
+        this.server = requireNonNull(server, "server is null");
+        this.client = server.getClient();
     }
 
     @Override
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        elasticsearch = new ElasticsearchServer(image, ImmutableMap.of());
+        return ElasticsearchQueryRunner.builder(server)
+                .setInitialTables(REQUIRED_TPCH_TABLES)
+                .build();
+    }
 
-        HostAndPort address = elasticsearch.getAddress();
-        client = new RestHighLevelClient(RestClient.builder(new HttpHost(address.getHost(), address.getPort())));
-
-        return createElasticsearchQueryRunner(elasticsearch.getAddress(), TpchTable.getTables(), ImmutableMap.of(), ImmutableMap.of(), 3);
+    @AfterAll
+    public final void destroy()
+            throws IOException
+    {
+        server.stop();
+        server = null;
+        client.close();
+        client = null;
     }
 
     @Override
     protected boolean hasBehavior(TestingConnectorBehavior connectorBehavior)
     {
-        switch (connectorBehavior) {
-            case SUPPORTS_COMMENT_ON_TABLE:
-            case SUPPORTS_COMMENT_ON_COLUMN:
-                return false;
-
-            case SUPPORTS_CREATE_TABLE:
-                return false;
-
-            case SUPPORTS_CREATE_SCHEMA:
-                return false;
-
-            case SUPPORTS_RENAME_TABLE:
-            case SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS:
-                return false;
-
-            case SUPPORTS_INSERT:
-                return false;
-
-            case SUPPORTS_LIMIT_PUSHDOWN:
-            case SUPPORTS_TOPN_PUSHDOWN:
-                return false;
-
-            default:
-                return super.hasBehavior(connectorBehavior);
-        }
+        return switch (connectorBehavior) {
+            case SUPPORTS_ADD_COLUMN,
+                 SUPPORTS_COMMENT_ON_COLUMN,
+                 SUPPORTS_COMMENT_ON_TABLE,
+                 SUPPORTS_CREATE_MATERIALIZED_VIEW,
+                 SUPPORTS_CREATE_SCHEMA,
+                 SUPPORTS_CREATE_TABLE,
+                 SUPPORTS_CREATE_VIEW,
+                 SUPPORTS_DELETE,
+                 SUPPORTS_INSERT,
+                 SUPPORTS_LIMIT_PUSHDOWN,
+                 SUPPORTS_MERGE,
+                 SUPPORTS_RENAME_COLUMN,
+                 SUPPORTS_RENAME_TABLE,
+                 SUPPORTS_ROW_TYPE,
+                 SUPPORTS_SET_COLUMN_TYPE,
+                 SUPPORTS_TOPN_PUSHDOWN,
+                 SUPPORTS_UPDATE -> false;
+            default -> super.hasBehavior(connectorBehavior);
+        };
     }
 
     /**
      * This method overrides the default values used for the data provider
-     * of the test {@link AbstractTestQueries#testLargeIn(int)} by taking
+     * of the test {@link AbstractTestQueries#testLargeIn()} by taking
      * into account that by default Elasticsearch supports only up to `1024`
      * clauses in query.
      * <p>
@@ -120,30 +117,19 @@ public abstract class BaseElasticsearchConnectorTest
      * @return the amount of clauses to be used in large queries
      */
     @Override
-    protected Object[][] largeInValuesCountData()
+    protected List<Integer> largeInValuesCountData()
     {
-        return new Object[][] {
-                {200},
-                {500},
-                {1000}
-        };
-    }
-
-    @AfterClass(alwaysRun = true)
-    public final void destroy()
-            throws IOException
-    {
-        elasticsearch.stop();
-        client.close();
+        return ImmutableList.of(200, 500, 1000);
     }
 
     @Test
     public void testWithoutBackpressure()
     {
+        String catalogName = getSession().getCatalog().orElseThrow();
         assertQuerySucceeds("SELECT * FROM orders");
         // Check that JMX stats show no sign of backpressure
-        assertQueryReturnsEmptyResult("SELECT 1 FROM jmx.current.\"trino.plugin.elasticsearch.client:*\" WHERE \"backpressurestats.alltime.count\" > 0");
-        assertQueryReturnsEmptyResult("SELECT 1 FROM jmx.current.\"trino.plugin.elasticsearch.client:*\" WHERE \"backpressurestats.alltime.max\" > 0");
+        assertQueryReturnsEmptyResult(format("SELECT 1 FROM jmx.current.\"trino.plugin.elasticsearch.client:*name=%s*\" WHERE \"backpressurestats.alltime.count\" > 0", catalogName));
+        assertQueryReturnsEmptyResult(format("SELECT 1 FROM jmx.current.\"trino.plugin.elasticsearch.client:*name=%s*\" WHERE \"backpressurestats.alltime.max\" > 0", catalogName));
     }
 
     @Test
@@ -154,15 +140,12 @@ public abstract class BaseElasticsearchConnectorTest
         assertQuery("SELECT orderkey, custkey, orderstatus, totalprice, orderdate, orderpriority, clerk, shippriority, comment  FROM orders");
     }
 
-    /**
-     * The column metadata for the Elasticsearch connector tables are provided
-     * based on the column name in alphabetical order.
-     */
-    @Test
     @Override
-    public void testDescribeTable()
+    protected MaterializedResult getDescribeOrdersResult()
     {
-        MaterializedResult expectedColumns = resultBuilder(getSession(), VARCHAR, VARCHAR, VARCHAR, VARCHAR)
+        // The column metadata for the Elasticsearch connector tables are provided
+        // based on the column name in alphabetical order.
+        return resultBuilder(getSession(), VARCHAR, VARCHAR, VARCHAR, VARCHAR)
                 .row("clerk", "varchar", "", "")
                 .row("comment", "varchar", "", "")
                 .row("custkey", "bigint", "", "")
@@ -173,8 +156,6 @@ public abstract class BaseElasticsearchConnectorTest
                 .row("shippriority", "bigint", "", "")
                 .row("totalprice", "real", "", "")
                 .build();
-        MaterializedResult actualColumns = computeActual("DESCRIBE orders");
-        assertEquals(actualColumns, expectedColumns);
     }
 
     @Test
@@ -197,14 +178,16 @@ public abstract class BaseElasticsearchConnectorTest
         // and there's no requirement that the conform to a specific shape or contain certain keywords.
         assertExplain(
                 "EXPLAIN SELECT name FROM nation ORDER BY nationkey DESC NULLS LAST LIMIT 5",
-                "TopNPartial\\[5 by \\(nationkey DESC");
+                "TopNPartial\\[count = 5, orderBy = \\[nationkey DESC");
     }
 
+    @Test
     @Override
     public void testShowCreateTable()
     {
+        String catalogName = getSession().getCatalog().orElseThrow();
         assertThat(computeActual("SHOW CREATE TABLE orders").getOnlyValue())
-                .isEqualTo("CREATE TABLE elasticsearch.tpch.orders (\n" +
+                .isEqualTo(format("CREATE TABLE %s.tpch.orders (\n", catalogName) +
                         "   clerk varchar,\n" +
                         "   comment varchar,\n" +
                         "   custkey bigint,\n" +
@@ -221,20 +204,7 @@ public abstract class BaseElasticsearchConnectorTest
     @Override
     public void testShowColumns()
     {
-        MaterializedResult actual = computeActual("SHOW COLUMNS FROM orders");
-        MaterializedResult expected = resultBuilder(getSession(), VARCHAR, VARCHAR, VARCHAR, VARCHAR)
-                .row("clerk", "varchar", "", "")
-                .row("comment", "varchar", "", "")
-                .row("custkey", "bigint", "", "")
-                .row("orderdate", "timestamp(3)", "", "")
-                .row("orderkey", "bigint", "", "")
-                .row("orderpriority", "varchar", "", "")
-                .row("orderstatus", "varchar", "", "")
-                .row("shippriority", "bigint", "", "")
-                .row("totalprice", "real", "", "")
-                .build();
-
-        assertEquals(expected, actual);
+        assertThat(query("SHOW COLUMNS FROM orders")).result().matches(getDescribeOrdersResult());
     }
 
     @Test
@@ -254,7 +224,7 @@ public abstract class BaseElasticsearchConnectorTest
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("null_keyword", 32)
                 .put("custkey", 1301)
-                .build());
+                .buildOrThrow());
 
         assertQueryReturnsEmptyResult("SELECT * FROM null_predicate1 WHERE null_keyword IS NULL");
         assertQueryReturnsEmptyResult("SELECT * FROM null_predicate1 WHERE null_keyword = '10' OR null_keyword IS NULL");
@@ -279,9 +249,7 @@ public abstract class BaseElasticsearchConnectorTest
                 "  }" +
                 "}";
         createIndex(indexName, properties);
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("custkey", 1301)
-                .build());
+        index(indexName, ImmutableMap.of("custkey", 1301));
 
         // not null filter
         assertQueryReturnsEmptyResult("SELECT * FROM null_predicate2 WHERE null_keyword IS NOT NULL");
@@ -297,7 +265,7 @@ public abstract class BaseElasticsearchConnectorTest
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("null_keyword", 32)
                 .put("custkey", 1302)
-                .build());
+                .buildOrThrow());
 
         assertQuery("SELECT custkey, null_keyword FROM null_predicate2 WHERE null_keyword = '32' OR null_keyword IS NULL", "VALUES (1301, NULL), (1302, 32)");
         assertQuery("SELECT custkey FROM null_predicate2 WHERE null_keyword = '32' OR null_keyword IS NULL", "VALUES (1301), (1302)");
@@ -312,7 +280,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("name", "nestfield")
                 .put("fields.fielda", 32)
                 .put("fields.fieldb", "valueb")
-                .build());
+                .buildOrThrow());
 
         assertQuery(
                 "SELECT name, fields.fielda, fields.fieldb FROM data",
@@ -328,7 +296,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("field", "value")
                 .put("Conflict", "conflict1")
                 .put("conflict", "conflict2")
-                .build());
+                .buildOrThrow());
 
         assertQuery(
                 "SELECT * FROM name_conflict",
@@ -345,7 +313,7 @@ public abstract class BaseElasticsearchConnectorTest
         String mapping = "" +
                 "{" +
                 "      \"_meta\": {" +
-                "        \"presto\": {" +
+                "        \"trino\": {" +
                 "          \"a\": {" +
                 "            \"b\": {" +
                 "              \"y\": {" +
@@ -430,8 +398,8 @@ public abstract class BaseElasticsearchConnectorTest
                                         .add("hello")
                                         .add("world")
                                         .build())
-                                .build())
-                        .build())
+                                .buildOrThrow())
+                        .buildOrThrow())
                 .put("c", ImmutableMap.<String, Object>builder()
                         .put("d", "foo")
                         .put("e", "bar")
@@ -442,21 +410,21 @@ public abstract class BaseElasticsearchConnectorTest
                                                 .add(20)
                                                 .build())
                                         .put("h", 100)
-                                        .build())
+                                        .buildOrThrow())
                                 .add(ImmutableMap.<String, Object>builder()
                                         .put("g", ImmutableList.<Integer>builder()
                                                 .add(30)
                                                 .add(40)
                                                 .build())
                                         .put("h", 200)
-                                        .build())
+                                        .buildOrThrow())
                                 .build())
-                        .build())
+                        .buildOrThrow())
                 .put("j", ImmutableList.<Long>builder()
                         .add(50L)
                         .add(60L)
                         .build())
-                .build());
+                .buildOrThrow());
 
         assertQuery(
                 "SELECT a.b.y[1], c.f[1].g[2], c.f[2].g[1], j[2], k[1] FROM test_arrays",
@@ -467,13 +435,13 @@ public abstract class BaseElasticsearchConnectorTest
     public void testAsRawJson()
             throws IOException
     {
-        String indexName = "raw_json_" + randomTableSuffix();
+        String indexName = "raw_json_" + randomNameSuffix();
 
         @Language("JSON")
         String mapping = "" +
                 "{" +
                 "  \"_meta\": {" +
-                "    \"presto\": {" +
+                "    \"trino\": {" +
                 "      \"es_object\": {" +
                 "        \"array_of_string_arrays\": {" +
                 "          \"asRawJson\": true" +
@@ -558,7 +526,7 @@ public abstract class BaseElasticsearchConnectorTest
 
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("es_object", ImmutableMap.<String, Object>builder()
-                        .put("array_of_string_arrays", ImmutableList.<List>builder()
+                        .put("array_of_string_arrays", ImmutableList.<List<String>>builder()
                                 .add(ImmutableList.<String>builder()
                                         .add("abc")
                                         .add("def")
@@ -571,9 +539,9 @@ public abstract class BaseElasticsearchConnectorTest
                                         .add(345)
                                         .build())
                                 .build())
-                        .build())
+                        .buildOrThrow())
                 .put("es_array_object", ImmutableMap.<String, Object>builder()
-                        .put("array_of_string_arrays", ImmutableList.<List>builder()
+                        .put("array_of_string_arrays", ImmutableList.<List<String>>builder()
                                 .add(ImmutableList.<String>builder()
                                         .add("abc")
                                         .add("def")
@@ -586,9 +554,9 @@ public abstract class BaseElasticsearchConnectorTest
                                         .add(345)
                                         .build())
                                 .build())
-                        .build())
+                        .buildOrThrow())
                 .put("es_raw_object", ImmutableMap.<String, Object>builder()
-                        .put("array_of_string_arrays", ImmutableList.<List>builder()
+                        .put("array_of_string_arrays", ImmutableList.<List<String>>builder()
                                 .add(ImmutableList.<String>builder()
                                         .add("abc")
                                         .add("def")
@@ -601,8 +569,8 @@ public abstract class BaseElasticsearchConnectorTest
                                         .add(345)
                                         .build())
                                 .build())
-                        .build())
-                .put("array_of_string_arrays", ImmutableList.<List>builder()
+                        .buildOrThrow())
+                .put("array_of_string_arrays", ImmutableList.<List<String>>builder()
                         .add(ImmutableList.<String>builder()
                                 .add("abc")
                                 .add("def")
@@ -616,25 +584,25 @@ public abstract class BaseElasticsearchConnectorTest
                                 .build())
                         .build())
                 .put("order_field", 1)
-                .build());
+                .buildOrThrow());
 
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("es_object", ImmutableMap.<String, Object>builder()
                         .put("array_of_string_arrays", "Join the Trino Slack: https://trino.io/slack.html")
                         .put("arrayOfIntArrays", 867)
-                        .build())
+                        .buildOrThrow())
                 .put("es_array_object", ImmutableMap.<String, Object>builder()
                         .put("array_of_string_arrays", "If you like Presto, you'll love Trino: https://trino.io/slack.html")
                         .put("arrayOfIntArrays", 321)
-                        .build())
+                        .buildOrThrow())
                 .put("es_raw_object", ImmutableMap.<String, Object>builder()
                         .put("array_of_string_arrays", "The founders and core contributors of Presto, and are now working on Trino: https://trino.io/blog/2020/12/27/announcing-trino.html")
                         .put("arrayOfIntArrays", 654)
-                        .build())
+                        .buildOrThrow())
                 .put("array_of_string_arrays", "Check out the bi-weekly Trino Community Broadcast https://trino.io/broadcast/")
                 .put("array_of_long_arrays", 5309L)
                 .put("order_field", 2)
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -653,7 +621,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .row(null, null, "\"Check out the bi-weekly Trino Community Broadcast https://trino.io/broadcast/\"", null, null, null, "5309")
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
 
         MaterializedResult nestedRows = computeActual("" +
                 "SELECT " +
@@ -672,7 +640,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .row(null, null, "\"Join the Trino Slack: https://trino.io/slack.html\"", null, null, null, "867")
                 .build();
 
-        assertEquals(nestedRows.getMaterializedRows(), nestedExpected.getMaterializedRows());
+        assertThat(nestedRows.getMaterializedRows()).isEqualTo(nestedExpected.getMaterializedRows());
 
         MaterializedResult arrayRows = computeActual("" +
                 "SELECT " +
@@ -691,7 +659,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .row(null, null, "\"If you like Presto, you'll love Trino: https://trino.io/slack.html\"", null, null, null, "321")
                 .build();
 
-        assertEquals(arrayRows.getMaterializedRows(), arrayExpected.getMaterializedRows());
+        assertThat(arrayRows.getMaterializedRows()).isEqualTo(arrayExpected.getMaterializedRows());
 
         MaterializedResult rawRows = computeActual("" +
                 "SELECT " +
@@ -710,20 +678,20 @@ public abstract class BaseElasticsearchConnectorTest
                 .row(null, null, "\"The founders and core contributors of Presto, and are now working on Trino: https://trino.io/blog/2020/12/27/announcing-trino.html\"", null, null, null, "654")
                 .build();
 
-        assertEquals(rawRows.getMaterializedRows(), rawRowsExpected.getMaterializedRows());
+        assertThat(rawRows.getMaterializedRows()).isEqualTo(rawRowsExpected.getMaterializedRows());
     }
 
     @Test
     public void testAsRawJsonForAllPrimitiveTypes()
             throws IOException
     {
-        String indexName = "raw_json_primitive_" + randomTableSuffix();
+        String indexName = "raw_json_primitive_" + randomNameSuffix();
 
         @Language("JSON")
         String mapping = "" +
                 "{" +
                 "  \"_meta\": {" +
-                "    \"presto\": {" +
+                "    \"trino\": {" +
                 "      \"es_binary\": {" +
                 "        \"asRawJson\": true" +
                 "      }," +
@@ -793,7 +761,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("es_double", (double) 123)
                 .put("es_float", (float) 123)
                 .put("order_field", 1)
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -811,9 +779,10 @@ public abstract class BaseElasticsearchConnectorTest
         MaterializedResult expected = resultBuilder(getSession(), rows.getTypes())
                 .row("\"dGVzdA==\"", "true", "123", "123", "123", "123", "123.0", "123.0")
                 .build();
-        rows.getTypes().forEach(VarcharType.class::isInstance);
+        assertThat(rows.getTypes())
+                .hasOnlyElementsOfType(VarcharType.class);
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
 
         deleteIndex(indexName);
     }
@@ -822,13 +791,13 @@ public abstract class BaseElasticsearchConnectorTest
     public void testAsRawJsonCases()
             throws IOException
     {
-        String indexName = "raw_json_cases_" + randomTableSuffix();
+        String indexName = "raw_json_cases_" + randomNameSuffix();
 
         @Language("JSON")
         String mapping = "" +
                 "{" +
                 "  \"_meta\": {" +
-                "    \"presto\": {" +
+                "    \"trino\": {" +
                 "      \"es_binary\": {" +
                 "        \"asRawJson\": true" +
                 "      }," +
@@ -859,7 +828,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("es_binary", "test".getBytes(UTF_8))
                 .put("es_boolean", true)
                 .put("es_timestamp", 123)
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -872,8 +841,9 @@ public abstract class BaseElasticsearchConnectorTest
                 .row("\"dGVzdA==\"", "true", "123")
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
-        rows.getTypes().forEach(VarcharType.class::isInstance);
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
+        assertThat(rows.getTypes())
+                .hasOnlyElementsOfType(VarcharType.class);
 
         deleteIndex(indexName);
     }
@@ -882,13 +852,13 @@ public abstract class BaseElasticsearchConnectorTest
     public void testAsRawJsonAndIsArraySameFieldException()
             throws IOException
     {
-        String indexName = "raw_json_array_exception" + randomTableSuffix();
+        String indexName = "raw_json_array_exception" + randomNameSuffix();
 
         @Language("JSON")
         String mapping = "" +
                 "{" +
                 "  \"_meta\": {" +
-                "    \"presto\": {" +
+                "    \"trino\": {" +
                 "      \"array_raw_field\": {" +
                 "        \"asRawJson\": true," +
                 "        \"isArray\": true" +
@@ -904,9 +874,9 @@ public abstract class BaseElasticsearchConnectorTest
 
         createIndex(indexName, mapping);
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("array_raw_field", "test")
-                .build());
+        assertQueryReturnsEmptyResult("SHOW TABLES LIKE '" + indexName + "'");
+
+        index(indexName, ImmutableMap.of("array_raw_field", "test"));
 
         assertThatThrownBy(() -> computeActual("SELECT array_raw_field FROM " + indexName))
                 .hasMessage("A column, (array_raw_field) cannot be declared as a Trino array and also be rendered as json.");
@@ -924,7 +894,7 @@ public abstract class BaseElasticsearchConnectorTest
         String mapping = "" +
                 "{" +
                 "      \"_meta\": {" +
-                "        \"presto\": {" +
+                "        \"trino\": {" +
                 "          \"a\": {" +
                 "                \"isArray\": true" +
                 "          }" +
@@ -939,20 +909,53 @@ public abstract class BaseElasticsearchConnectorTest
 
         createIndex(indexName, mapping);
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .build());
+        index(indexName, ImmutableMap.of());
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("a", "hello")
-                .build());
+        index(indexName, ImmutableMap.of("a", "hello"));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("a", ImmutableList.of("foo", "bar"))
-                .build());
+        index(indexName, ImmutableMap.of("a", ImmutableList.of("foo", "bar")));
 
         assertQuery(
                 "SELECT a FROM test_mixed_arrays",
                 "VALUES NULL, ARRAY['hello'], ARRAY['foo', 'bar']");
+    }
+
+    @Test
+    public void testEmptyNumericFields()
+            throws IOException
+    {
+        String indexName = "emptynumeric";
+
+        @Language("JSON")
+        String mapping = "" +
+                "{" +
+                "  \"properties\": { " +
+                "    \"byte_column\":         {\"type\": \"byte\"}," +
+                "    \"short_column\":        {\"type\": \"short\"}," +
+                "    \"integer_column\":      {\"type\": \"integer\"}," +
+                "    \"long_column\":         {\"type\": \"long\"}," +
+                "    \"float_column\":        {\"type\": \"float\"}," +
+                "    \"scaled_float_column\": {\"type\": \"scaled_float\", \"scaling_factor\": 100}," +
+                "    \"double_column\":       {\"type\": \"double\"}" +
+                "  }" +
+                "}";
+
+        createIndex(indexName, mapping);
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("byte_column", "")
+                .put("short_column", "")
+                .put("integer_column", "")
+                .put("long_column", "")
+                .put("float_column", "")
+                .put("scaled_float_column", "")
+                .put("double_column", "")
+                .buildOrThrow());
+
+        assertQuery(
+                "SELECT byte_column, short_column, integer_column, long_column, float_column, scaled_float_column, double_column FROM emptynumeric",
+                "VALUES (NULL, NULL, NULL, NULL, NULL, NULL, NULL)");
+
+        deleteIndex(indexName);
     }
 
     @Test
@@ -965,7 +968,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("emptyobject", ImmutableMap.of())
                 .put("fields.fielda", 32)
                 .put("fields.fieldb", ImmutableMap.of())
-                .build());
+                .buildOrThrow());
 
         assertQuery(
                 "SELECT name, fields.fielda FROM emptyobject",
@@ -1000,6 +1003,120 @@ public abstract class BaseElasticsearchConnectorTest
         assertQuery(
                 "SELECT a.b.c FROM nested_variants",
                 "VALUES 'value1', 'value2', 'value3', 'value4'");
+    }
+
+    @Test
+    public void testLike()
+            throws IOException
+    {
+        String indexName = "like_test";
+
+        @Language("JSON")
+        String mappings = "" +
+                "{" +
+                "  \"properties\": { " +
+                "    \"keyword_column\":   { \"type\": \"keyword\" }," +
+                "    \"text_column\":      { \"type\": \"text\" }" +
+                "  }" +
+                "}";
+
+        createIndex(indexName, mappings);
+
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "so.me tex\\t")
+                .put("text_column", "so.me tex\\t")
+                .buildOrThrow());
+
+        // Add another document to make sure '.' is escaped and not treated as any character
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "soome tex\\t")
+                .put("text_column", "soome tex\\t")
+                .buildOrThrow());
+
+        // Add another document to make sure '%' can be escaped and not treated as any character
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "soome%text")
+                .put("text_column", "soome%text")
+                .buildOrThrow());
+
+        // Add another document to make sure utf8 character sequence length is right
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "中文")
+                .put("text_column", "中文")
+                .buildOrThrow());
+
+        // Add another document to make sure utf8 character sequence length is right
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "こんにちは")
+                .put("text_column", "こんにちは")
+                .buildOrThrow());
+
+        // Add another document to make sure utf8 character sequence length is right
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "안녕하세요")
+                .put("text_column", "안녕하세요")
+                .buildOrThrow());
+
+        // Add another document to make sure utf8 character sequence length is right
+        index(indexName, ImmutableMap.<String, Object>builder()
+                .put("keyword_column", "Привет")
+                .put("text_column", "Привет")
+                .buildOrThrow());
+
+        assertThat(query("" +
+                "SELECT " +
+                "keyword_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE 's_.m%ex\\t'"))
+                .matches("VALUES VARCHAR 'so.me tex\\t'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                 "SELECT " +
+                 "text_column " +
+                 "FROM " + indexName + " " +
+                 "WHERE text_column LIKE 's_.m%ex\\t'"))
+                .matches("VALUES VARCHAR 'so.me tex\\t'");
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE 'soome$%%' ESCAPE '$'"))
+                .matches("VALUES VARCHAR 'soome%text'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE '中%'"))
+                .matches("VALUES VARCHAR '中文'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE 'こんに%'"))
+                .matches("VALUES VARCHAR 'こんにちは'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE '안녕하%'"))
+                .matches("VALUES VARCHAR '안녕하세요'")
+                .isFullyPushedDown();
+
+        assertThat(query("" +
+                "SELECT " +
+                "text_column " +
+                "FROM " + indexName + " " +
+                "WHERE keyword_column LIKE 'При%'"))
+                .matches("VALUES VARCHAR 'Привет'")
+                .isFullyPushedDown();
     }
 
     @Test
@@ -1042,7 +1159,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("ipv4_column", "1.2.3.4")
                 .put("ipv6_column", "2001:db8:0:0:1:0:0:1")
                 .put("scaled_float_column", 123456.78d)
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -1076,7 +1193,7 @@ public abstract class BaseElasticsearchConnectorTest
                         123456.78d)
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
     }
 
     @Test
@@ -1099,14 +1216,14 @@ public abstract class BaseElasticsearchConnectorTest
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("long_column", 1L)
                 .put("unsupported_type", ImmutableList.of("foo", "bar"))
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("SELECT * FROM unsupported_types");
         MaterializedResult expected = resultBuilder(getSession(), rows.getTypes())
                 .row(1L)
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
     }
 
     @Test
@@ -1125,25 +1242,15 @@ public abstract class BaseElasticsearchConnectorTest
 
         createIndex(indexName, mappings);
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("boolean_column", true)
-                .build());
+        index(indexName, ImmutableMap.of("boolean_column", true));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("boolean_column", "true")
-                .build());
+        index(indexName, ImmutableMap.of("boolean_column", "true"));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("boolean_column", false)
-                .build());
+        index(indexName, ImmutableMap.of("boolean_column", false));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("boolean_column", "false")
-                .build());
+        index(indexName, ImmutableMap.of("boolean_column", "false"));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("boolean_column", "")
-                .build());
+        index(indexName, ImmutableMap.of("boolean_column", ""));
 
         MaterializedResult rows = computeActual("SELECT boolean_column FROM booleans");
 
@@ -1174,21 +1281,13 @@ public abstract class BaseElasticsearchConnectorTest
 
         createIndex(indexName, mappings);
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("timestamp_column", "2015-01-01")
-                .build());
+        index(indexName, ImmutableMap.of("timestamp_column", "2015-01-01"));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("timestamp_column", "2015-01-01T12:10:30Z")
-                .build());
+        index(indexName, ImmutableMap.of("timestamp_column", "2015-01-01T12:10:30Z"));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("timestamp_column", 1420070400001L)
-                .build());
+        index(indexName, ImmutableMap.of("timestamp_column", 1420070400001L));
 
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("timestamp_column", "1420070400001")
-                .build());
+        index(indexName, ImmutableMap.of("timestamp_column", "1420070400001"));
 
         MaterializedResult rows = computeActual("SELECT timestamp_column FROM timestamps");
 
@@ -1200,6 +1299,37 @@ public abstract class BaseElasticsearchConnectorTest
                 .build();
 
         assertThat(rows.getMaterializedRows()).containsExactlyInAnyOrderElementsOf(expected.getMaterializedRows());
+    }
+
+    @Test
+    public void testNestedTimestamps()
+            throws IOException
+    {
+        String indexName = "nested_timestamps";
+
+        @Language("JSON")
+        String mappings = "" +
+                "{" +
+                "  \"properties\":{" +
+                "    \"field\": {" +
+                "      \"properties\": {" +
+                "        \"timestamp_column\": { \"type\": \"date\" }" +
+                "      }" +
+                "    }" +
+                "  }" +
+                "}";
+
+        createIndex(indexName, mappings);
+
+        index(indexName, ImmutableMap.of("field", ImmutableMap.of("timestamp_column", 0)));
+        index(indexName, ImmutableMap.of("field", ImmutableMap.of("timestamp_column", "1")));
+        index(indexName, ImmutableMap.of("field", ImmutableMap.of("timestamp_column", "1970-01-01T01:01:00+0000")));
+
+        assertThat(query("SELECT field.timestamp_column FROM " + indexName))
+                .matches("VALUES " +
+                        "(TIMESTAMP '1970-01-01 00:00:00.000')," +
+                        "(TIMESTAMP '1970-01-01 00:00:00.001')," +
+                        "(TIMESTAMP '1970-01-01 01:01:00.000')");
     }
 
     @Test
@@ -1222,26 +1352,25 @@ public abstract class BaseElasticsearchConnectorTest
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("text_column", "foo")
                 .put("scaled_float_column", 123.4567d)
-                .build());
+                .buildOrThrow());
 
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("text_column", "bar")
                 .put("scaled_float_column", 123.46d)
-                .build());
+                .buildOrThrow());
 
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("text_column", "random value")
                 .put("scaled_float_column", 9.8d)
-                .build());
+                .buildOrThrow());
 
         // Trino query filters in the engine, so the rounding (dependent on scaling factor) does not impact results
-        assertEquals(
-                computeActual("" +
-                        "SELECT " +
-                        "text_column, " +
-                        "scaled_float_column " +
-                        "FROM scaled_float_type WHERE scaled_float_column = 123.46"),
-                resultBuilder(getSession(), ImmutableList.of(VARCHAR, DOUBLE))
+        assertThat(query("""
+                SELECT text_column, scaled_float_column
+                FROM scaled_float_type
+                WHERE scaled_float_column = 123.46
+                """))
+                .result().matches(resultBuilder(getSession(), ImmutableList.of(VARCHAR, DOUBLE))
                         .row("bar", 123.46d)
                         .build());
     }
@@ -1270,7 +1399,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("double_column", "1.0")
                 .put("integer_column", "1")
                 .put("long_column", "1")
-                .build());
+                .buildOrThrow());
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -1284,7 +1413,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .row(1.0f, 1.0d, 1, 1L)
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
     }
 
     @Test
@@ -1327,7 +1456,7 @@ public abstract class BaseElasticsearchConnectorTest
                 .put("timestamp_column", 1569888000000L)
                 .put("ipv4_column", "1.2.3.4")
                 .put("ipv6_column", "2001:db8:0:0:1:0:0:1")
-                .build());
+                .buildOrThrow());
 
         // _score column
         assertQuery("SELECT count(*) FROM \"filter_pushdown: cool\" WHERE _score > 0", "VALUES 1");
@@ -1458,7 +1587,7 @@ public abstract class BaseElasticsearchConnectorTest
                         .put("timestamp_column", 0)
                         .put("ipv4_column", "1.2.3.4")
                         .put("ipv6_column", "2001:db8:0:0:1:0:0:1")
-                        .build()));
+                        .buildOrThrow()));
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -1480,7 +1609,7 @@ public abstract class BaseElasticsearchConnectorTest
                         LocalDateTime.of(1970, 1, 1, 0, 0), "1.2.3.4", "2001:db8::1:0:0:1")
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
     }
 
     @Test
@@ -1528,7 +1657,7 @@ public abstract class BaseElasticsearchConnectorTest
                         .put("timestamp_column", 0)
                         .put("ipv4_column", "1.2.3.4")
                         .put("ipv6_column", "2001:db8:0:0:1:0:0:1")
-                        .build()));
+                        .buildOrThrow()));
 
         MaterializedResult rows = computeActual("" +
                 "SELECT " +
@@ -1550,19 +1679,13 @@ public abstract class BaseElasticsearchConnectorTest
                         LocalDateTime.of(1970, 1, 1, 0, 0), "1.2.3.4", "2001:db8::1:0:0:1")
                 .build();
 
-        assertEquals(rows.getMaterializedRows(), expected.getMaterializedRows());
+        assertThat(rows.getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
     }
 
     @Test
     public void testQueryString()
     {
-        MaterializedResult actual = computeActual("SELECT count(*) FROM \"orders: +packages -slyly\"");
-
-        MaterializedResult expected = resultBuilder(getSession(), ImmutableList.of(BIGINT))
-                .row(1639L)
-                .build();
-
-        assertEquals(actual, expected);
+        assertQuery("SELECT count(*) FROM \"orders: +packages -slyly\"", "VALUES 1639");
     }
 
     @Test
@@ -1573,7 +1696,7 @@ public abstract class BaseElasticsearchConnectorTest
         index(indexName, ImmutableMap.<String, Object>builder()
                 .put("Name", "john")
                 .put("AGE", 32)
-                .build());
+                .buildOrThrow());
 
         assertQuery(
                 "SELECT name, age FROM mixed_case",
@@ -1597,9 +1720,7 @@ public abstract class BaseElasticsearchConnectorTest
                 "  }" +
                 "}";
         createIndex(indexName, properties);
-        index(indexName, ImmutableMap.<String, Object>builder()
-                .put("numeric_keyword", 20)
-                .build());
+        index(indexName, ImmutableMap.of("numeric_keyword", 20));
 
         assertQuery(
                 "SELECT numeric_keyword FROM numeric_keyword",
@@ -1620,7 +1741,7 @@ public abstract class BaseElasticsearchConnectorTest
     public void testAlias()
             throws IOException
     {
-        String aliasName = format("alias_%s", randomTableSuffix());
+        String aliasName = format("alias_%s", randomNameSuffix());
         addAlias("orders", aliasName);
 
         assertQuery(
@@ -1640,7 +1761,8 @@ public abstract class BaseElasticsearchConnectorTest
         testSelectInformationSchemaColumns();
     }
 
-    @Test(enabled = false) // TODO (https://github.com/trinodb/trino/issues/2428)
+    @Test // TODO (https://github.com/trinodb/trino/issues/2428)
+    @Disabled
     public void testMultiIndexAlias()
             throws IOException
     {
@@ -1650,34 +1772,6 @@ public abstract class BaseElasticsearchConnectorTest
         assertQuery(
                 "SELECT count(*) FROM multi_alias",
                 "SELECT (SELECT count(*) FROM region) + (SELECT count(*) FROM nation)");
-    }
-
-    @Test
-    public void testPassthroughQuery()
-    {
-        @Language("JSON")
-        String query = "{\n" +
-                "    \"size\": 0,\n" +
-                "    \"aggs\" : {\n" +
-                "        \"max_orderkey\" : { \"max\" : { \"field\" : \"orderkey\" } },\n" +
-                "        \"sum_orderkey\" : { \"sum\" : { \"field\" : \"orderkey\" } }\n" +
-                "    }\n" +
-                "}";
-
-        assertQuery(
-                format("WITH data(r) AS (" +
-                        "   SELECT CAST(json_parse(result) AS ROW(aggregations ROW(max_orderkey ROW(value BIGINT), sum_orderkey ROW(value BIGINT)))) " +
-                        "   FROM \"orders$query:%s\") " +
-                        "SELECT r.aggregations.max_orderkey.value, r.aggregations.sum_orderkey.value " +
-                        "FROM data", BaseEncoding.base32().encode(query.getBytes(UTF_8))),
-                "VALUES (60000, 449872500)");
-
-        assertQueryFails(
-                "SELECT * FROM \"orders$query:invalid-base32-encoding\"",
-                "Elasticsearch query for 'orders' is not base32-encoded correctly");
-        assertQueryFails(
-                format("SELECT * FROM \"orders$query:%s\"", BaseEncoding.base32().encode("invalid json".getBytes(UTF_8))),
-                "Elasticsearch query for 'orders' is not valid JSON");
     }
 
     @Test
@@ -1697,7 +1791,7 @@ public abstract class BaseElasticsearchConnectorTest
         createIndex(indexName, mappings);
 
         assertQuery(format("SELECT column_name FROM information_schema.columns WHERE table_name = '%s'", indexName), "VALUES ('dummy_column')");
-        assertTrue(computeActual("SHOW TABLES").getOnlyColumnAsSet().contains(indexName));
+        assertThat(computeActual("SHOW TABLES").getOnlyColumnAsSet()).contains(indexName);
         assertQueryReturnsEmptyResult("SELECT * FROM " + indexName);
     }
 
@@ -1729,60 +1823,141 @@ public abstract class BaseElasticsearchConnectorTest
         assertTableDoesNotExist("nonexistent_table");
     }
 
-    protected void assertTableDoesNotExist(String name)
+    @Test
+    public void testQueryTableFunction()
     {
-        assertQueryReturnsEmptyResult(format("SELECT * FROM information_schema.columns WHERE table_name = '%s'", name));
-        assertFalse(computeActual("SHOW TABLES").getOnlyColumnAsSet().contains(name));
-        assertQueryFails("SELECT * FROM " + name, ".*Table 'elasticsearch.tpch." + name + "' does not exist");
+        String catalogName = getSession().getCatalog().orElseThrow();
+
+        // select single record
+        assertQuery("SELECT json_query(result, 'lax $[0][0].hits.hits._source') " +
+                        format("FROM TABLE(%s.system.raw_query(", catalogName) +
+                        "schema => 'tpch', " +
+                        "index => 'nation', " +
+                        "query => '{\"query\": {\"match\": {\"name\": \"ALGERIA\"}}}')) t(result)",
+                "VALUES '{\"nationkey\":0,\"name\":\"ALGERIA\",\"regionkey\":0,\"comment\":\" haggle. carefully final deposits detect slyly agai\"}'");
+
+        // parameters
+        Session session = Session.builder(getSession())
+                .addPreparedStatement(
+                        "my_query",
+                        format("SELECT json_query(result, 'lax $[0][0].hits.hits._source') FROM TABLE(%s.system.raw_query(schema => ?, index => ?, query => ?))", catalogName))
+                .build();
+        assertQuery(
+                session,
+                "EXECUTE my_query USING 'tpch', 'nation', '{\"query\": {\"match\": {\"name\": \"ALGERIA\"}}}'",
+                "VALUES '{\"nationkey\":0,\"name\":\"ALGERIA\",\"regionkey\":0,\"comment\":\" haggle. carefully final deposits detect slyly agai\"}'");
+
+        // select multiple records by range. Use array wrapper to wrap multiple results
+        assertQuery("SELECT array_sort(CAST(json_parse(json_query(result, 'lax $[0][0].hits.hits._source.name' WITH ARRAY WRAPPER)) AS array(varchar))) " +
+                        format("FROM TABLE(%s.system.raw_query(", catalogName) +
+                        "schema => 'tpch', " +
+                        "index => 'nation', " +
+                        "query => '{\"query\": {\"range\": {\"nationkey\": {\"gte\": 0,\"lte\": 3}}}}')) t(result)",
+                "VALUES ARRAY['ALGERIA', 'ARGENTINA', 'BRAZIL', 'CANADA']");
+
+        // use aggregations
+        @Language("JSON")
+        String query = "{\n" +
+                "    \"size\": 0,\n" +
+                "    \"aggs\" : {\n" +
+                "        \"max_orderkey\" : { \"max\" : { \"field\" : \"orderkey\" } },\n" +
+                "        \"sum_orderkey\" : { \"sum\" : { \"field\" : \"orderkey\" } }\n" +
+                "    }\n" +
+                "}";
+
+        assertQuery(
+                format("WITH data(r) AS (" +
+                        "   SELECT CAST(json_parse(result) AS ROW(aggregations ROW(max_orderkey ROW(value BIGINT), sum_orderkey ROW(value BIGINT)))) " +
+                        "   FROM TABLE(%s.system.raw_query(" +
+                        "                        schema => 'tpch', " +
+                        "                        index => 'orders', " +
+                        "                        query => '%s'))) " +
+                        "SELECT r.aggregations.max_orderkey.value, r.aggregations.sum_orderkey.value " +
+                        "FROM data", catalogName, query),
+                "VALUES (60000, 449872500)");
+
+        // no matches
+        assertQuery("SELECT json_query(result, 'lax $[0][0].hits.hits') " +
+                        format("FROM TABLE(%s.system.raw_query(", catalogName) +
+                        "schema => 'tpch', " +
+                        "index => 'nation', " +
+                        "query => '{\"query\": {\"match\": {\"name\": \"UTOPIA\"}}}')) t(result)",
+                "VALUES '[]'");
+
+        // syntax error
+        assertThat(query("SELECT * " +
+                format("FROM TABLE(%s.system.raw_query(", catalogName) +
+                "schema => 'tpch', " +
+                "index => 'nation', " +
+                "query => 'wrong syntax')) t(result)"))
+                .failure().hasMessageContaining("json_parse_exception");
     }
 
-    protected abstract String indexEndpoint(String index, String docId);
+    protected void assertTableDoesNotExist(String name)
+    {
+        String catalogName = getSession().getCatalog().orElseThrow();
+        assertQueryReturnsEmptyResult(format("SELECT * FROM information_schema.columns WHERE table_name = '%s'", name));
+        assertThat(computeActual("SHOW TABLES").getOnlyColumnAsSet().contains(name)).isFalse();
+        assertQueryFails("SELECT * FROM " + name, ".*Table '" + catalogName + ".tpch." + name + "' does not exist");
+    }
+
+    protected String indexEndpoint(String index, String docId)
+    {
+        return format("/%s/_doc/%s", index, docId);
+    }
 
     private void index(String index, Map<String, Object> document)
             throws IOException
     {
         String json = new ObjectMapper().writeValueAsString(document);
         String endpoint = format("%s?refresh", indexEndpoint(index, String.valueOf(System.nanoTime())));
-        client.getLowLevelClient()
-                .performRequest("PUT", endpoint, ImmutableMap.of(), new NStringEntity(json, ContentType.APPLICATION_JSON));
+
+        Request request = new Request("PUT", endpoint);
+        request.setJsonEntity(json);
+
+        client.getLowLevelClient().performRequest(request);
     }
 
     private void addAlias(String index, String alias)
             throws IOException
     {
         client.getLowLevelClient()
-                .performRequest("PUT", format("/%s/_alias/%s", index, alias));
+                .performRequest(new Request("PUT", format("/%s/_alias/%s", index, alias)));
 
         refreshIndex(alias);
     }
 
-    protected abstract String indexMapping(@Language("JSON") String properties);
+    protected String indexMapping(@Language("JSON") String properties)
+    {
+        return "{\"mappings\": " + properties + "}";
+    }
 
     private void createIndex(String indexName)
             throws IOException
     {
-        client.getLowLevelClient().performRequest("PUT", "/" + indexName);
+        client.getLowLevelClient().performRequest(new Request("PUT", "/" + indexName));
     }
 
     private void createIndex(String indexName, @Language("JSON") String properties)
             throws IOException
     {
         String mappings = indexMapping(properties);
-        client.getLowLevelClient()
-                .performRequest("PUT", "/" + indexName, ImmutableMap.of(), new NStringEntity(mappings, ContentType.APPLICATION_JSON));
+
+        Request request = new Request("PUT", "/" + indexName);
+        request.setJsonEntity(mappings);
+
+        client.getLowLevelClient().performRequest(request);
     }
 
     private void refreshIndex(String index)
             throws IOException
     {
-        client.getLowLevelClient()
-                .performRequest("GET", format("/%s/_refresh", index));
+        client.getLowLevelClient().performRequest(new Request("GET", format("/%s/_refresh", index)));
     }
 
     private void deleteIndex(String indexName)
             throws IOException
     {
-        client.getLowLevelClient()
-                .performRequest("DELETE", "/" + indexName);
+        client.getLowLevelClient().performRequest(new Request("DELETE", "/" + indexName));
     }
 }

@@ -15,12 +15,15 @@ package io.trino.operator.aggregation.state;
 
 import io.trino.array.BooleanBigArray;
 import io.trino.array.LongBigArray;
+import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
-import org.openjdk.jol.info.ClassLayout;
+import jakarta.annotation.Nullable;
 
-import javax.annotation.Nullable;
-
+import static io.airlift.slice.SizeOf.SIZE_OF_BYTE;
+import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static java.lang.System.arraycopy;
 
 public class LongDecimalWithOverflowStateFactory
         implements AccumulatorStateFactory<LongDecimalWithOverflowState>
@@ -32,41 +35,29 @@ public class LongDecimalWithOverflowStateFactory
     }
 
     @Override
-    public Class<? extends LongDecimalWithOverflowState> getSingleStateClass()
-    {
-        return SingleLongDecimalWithOverflowState.class;
-    }
-
-    @Override
     public LongDecimalWithOverflowState createGroupedState()
     {
         return new GroupedLongDecimalWithOverflowState();
-    }
-
-    @Override
-    public Class<? extends LongDecimalWithOverflowState> getGroupedStateClass()
-    {
-        return GroupedLongDecimalWithOverflowState.class;
     }
 
     public static class GroupedLongDecimalWithOverflowState
             extends AbstractGroupedAccumulatorState
             implements LongDecimalWithOverflowState
     {
-        private static final int INSTANCE_SIZE = ClassLayout.parseClass(GroupedLongDecimalWithOverflowState.class).instanceSize();
-        protected final BooleanBigArray isNotNull = new BooleanBigArray();
+        private static final int INSTANCE_SIZE = instanceSize(GroupedLongDecimalWithOverflowState.class);
+        private final BooleanBigArray isNotNull = new BooleanBigArray();
         /**
          * Stores 128-bit decimals as pairs of longs
          */
-        protected final LongBigArray unscaledDecimals = new LongBigArray();
+        private final LongBigArray unscaledDecimals = new LongBigArray();
         @Nullable
-        protected LongBigArray overflows; // lazily initialized on the first overflow
+        private LongBigArray overflows; // lazily initialized on the first overflow
 
         @Override
-        public void ensureCapacity(long size)
+        public void ensureCapacity(int size)
         {
             isNotNull.ensureCapacity(size);
-            unscaledDecimals.ensureCapacity(size * 2);
+            unscaledDecimals.ensureCapacity(size * 2L);
             if (overflows != null) {
                 overflows.ensureCapacity(size);
             }
@@ -87,13 +78,13 @@ public class LongDecimalWithOverflowStateFactory
         @Override
         public long[] getDecimalArray()
         {
-            return unscaledDecimals.getSegment(getGroupId() * 2);
+            return unscaledDecimals.getSegment(getGroupId() * 2L);
         }
 
         @Override
         public int getDecimalArrayOffset()
         {
-            return unscaledDecimals.getOffset(getGroupId() * 2);
+            return unscaledDecimals.getOffset(getGroupId() * 2L);
         }
 
         @Override
@@ -143,12 +134,22 @@ public class LongDecimalWithOverflowStateFactory
     public static class SingleLongDecimalWithOverflowState
             implements LongDecimalWithOverflowState
     {
-        private static final int INSTANCE_SIZE = ClassLayout.parseClass(SingleLongDecimalWithOverflowState.class).instanceSize();
-        protected static final int SIZE = (int) sizeOf(new long[2]);
+        private static final int INSTANCE_SIZE = instanceSize(SingleLongDecimalWithOverflowState.class);
+        private static final int SIZE = (int) sizeOf(new long[2]) + SIZE_OF_BYTE + SIZE_OF_LONG;
 
-        protected final long[] unscaledDecimal = new long[2];
-        protected boolean isNotNull;
-        protected long overflow;
+        private final long[] unscaledDecimal = new long[2];
+        private boolean isNotNull;
+        private long overflow;
+
+        public SingleLongDecimalWithOverflowState() {}
+
+        // for copying
+        private SingleLongDecimalWithOverflowState(long[] unscaledDecimal, boolean isNotNull, long overflow)
+        {
+            arraycopy(unscaledDecimal, 0, this.unscaledDecimal, 0, 2);
+            this.isNotNull = isNotNull;
+            this.overflow = overflow;
+        }
 
         @Override
         public boolean isNotNull()
@@ -196,6 +197,12 @@ public class LongDecimalWithOverflowStateFactory
         public long getEstimatedSize()
         {
             return INSTANCE_SIZE + SIZE;
+        }
+
+        @Override
+        public AccumulatorState copy()
+        {
+            return new SingleLongDecimalWithOverflowState(unscaledDecimal, isNotNull, overflow);
         }
     }
 }

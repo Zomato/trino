@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import io.trino.spi.TrinoException;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -24,23 +25,31 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.StandardErrorCode.INVALID_TABLE_PROPERTY;
 import static java.lang.Integer.parseInt;
 import static java.lang.String.format;
+import static java.util.Locale.ENGLISH;
+import static java.util.regex.Pattern.CASE_INSENSITIVE;
 
 public final class PartitionFields
 {
-    private static final String NAME = "[a-z_][a-z0-9_]*";
-    private static final String FUNCTION_ARGUMENT_NAME = "\\((" + NAME + ")\\)";
-    private static final String FUNCTION_ARGUMENT_NAME_AND_INT = "\\((" + NAME + "), *(\\d+)\\)";
+    private static final String UNQUOTED_IDENTIFIER = "[a-zA-Z_][a-zA-Z0-9_]*";
+    private static final String QUOTED_IDENTIFIER = "\"(?:\"\"|[^\"])*\"";
+    public static final String IDENTIFIER = "(" + UNQUOTED_IDENTIFIER + "|" + QUOTED_IDENTIFIER + ")";
+    private static final Pattern UNQUOTED_IDENTIFIER_PATTERN = Pattern.compile(UNQUOTED_IDENTIFIER);
+    private static final Pattern QUOTED_IDENTIFIER_PATTERN = Pattern.compile(QUOTED_IDENTIFIER);
 
-    private static final Pattern IDENTITY_PATTERN = Pattern.compile(NAME);
-    private static final Pattern YEAR_PATTERN = Pattern.compile("year" + FUNCTION_ARGUMENT_NAME);
-    private static final Pattern MONTH_PATTERN = Pattern.compile("month" + FUNCTION_ARGUMENT_NAME);
-    private static final Pattern DAY_PATTERN = Pattern.compile("day" + FUNCTION_ARGUMENT_NAME);
-    private static final Pattern HOUR_PATTERN = Pattern.compile("hour" + FUNCTION_ARGUMENT_NAME);
-    private static final Pattern BUCKET_PATTERN = Pattern.compile("bucket" + FUNCTION_ARGUMENT_NAME_AND_INT);
-    private static final Pattern TRUNCATE_PATTERN = Pattern.compile("truncate" + FUNCTION_ARGUMENT_NAME_AND_INT);
-    private static final Pattern VOID_PATTERN = Pattern.compile("void" + FUNCTION_ARGUMENT_NAME);
+    private static final String FUNCTION_ARGUMENT_NAME = "\\(" + IDENTIFIER + "\\)\\s*";
+    private static final String FUNCTION_ARGUMENT_NAME_AND_INT = "\\(" + IDENTIFIER + ",\\s*(\\d+)\\)";
+
+    private static final Pattern IDENTITY_PATTERN = Pattern.compile(IDENTIFIER, CASE_INSENSITIVE);
+    private static final Pattern YEAR_PATTERN = Pattern.compile("year" + FUNCTION_ARGUMENT_NAME, CASE_INSENSITIVE);
+    private static final Pattern MONTH_PATTERN = Pattern.compile("month" + FUNCTION_ARGUMENT_NAME, CASE_INSENSITIVE);
+    private static final Pattern DAY_PATTERN = Pattern.compile("day" + FUNCTION_ARGUMENT_NAME, CASE_INSENSITIVE);
+    private static final Pattern HOUR_PATTERN = Pattern.compile("hour" + FUNCTION_ARGUMENT_NAME, CASE_INSENSITIVE);
+    private static final Pattern BUCKET_PATTERN = Pattern.compile("bucket" + FUNCTION_ARGUMENT_NAME_AND_INT, CASE_INSENSITIVE);
+    private static final Pattern TRUNCATE_PATTERN = Pattern.compile("truncate" + FUNCTION_ARGUMENT_NAME_AND_INT, CASE_INSENSITIVE);
+    private static final Pattern VOID_PATTERN = Pattern.compile("void" + FUNCTION_ARGUMENT_NAME, CASE_INSENSITIVE);
 
     private static final Pattern ICEBERG_BUCKET_PATTERN = Pattern.compile("bucket\\[(\\d+)]");
     private static final Pattern ICEBERG_TRUNCATE_PATTERN = Pattern.compile("truncate\\[(\\d+)]");
@@ -49,29 +58,85 @@ public final class PartitionFields
 
     public static PartitionSpec parsePartitionFields(Schema schema, List<String> fields)
     {
-        PartitionSpec.Builder builder = PartitionSpec.builderFor(schema);
-        for (String field : fields) {
-            parsePartitionField(builder, field);
+        try {
+            PartitionSpec.Builder builder = PartitionSpec.builderFor(schema);
+            for (String field : fields) {
+                parsePartitionFields(schema, fields, builder, field);
+            }
+            return builder.build();
         }
-        return builder.build();
+        catch (RuntimeException e) {
+            throw new TrinoException(INVALID_TABLE_PROPERTY, "Unable to parse partitioning value: " + e.getMessage(), e);
+        }
     }
 
-    public static void parsePartitionField(PartitionSpec.Builder builder, String field)
+    private static void parsePartitionFields(Schema schema, List<String> fields, PartitionSpec.Builder builder, String field)
     {
-        @SuppressWarnings("PointlessBooleanExpression")
-        boolean matched = false ||
-                tryMatch(field, IDENTITY_PATTERN, match -> builder.identity(match.group())) ||
-                tryMatch(field, YEAR_PATTERN, match -> builder.year(match.group(1))) ||
-                tryMatch(field, MONTH_PATTERN, match -> builder.month(match.group(1))) ||
-                tryMatch(field, DAY_PATTERN, match -> builder.day(match.group(1))) ||
-                tryMatch(field, HOUR_PATTERN, match -> builder.hour(match.group(1))) ||
-                tryMatch(field, BUCKET_PATTERN, match -> builder.bucket(match.group(1), parseInt(match.group(2)))) ||
-                tryMatch(field, TRUNCATE_PATTERN, match -> builder.truncate(match.group(1), parseInt(match.group(2)))) ||
-                tryMatch(field, VOID_PATTERN, match -> builder.alwaysNull(match.group(1))) ||
-                false;
+        for (int i = 1; i < schema.columns().size() + fields.size(); i++) {
+            try {
+                parsePartitionField(builder, field, i == 1 ? "" : "_" + i);
+                return;
+            }
+            catch (IllegalArgumentException e) {
+                if (e.getMessage().contains("Cannot create partition from name that exists in schema")
+                        || e.getMessage().contains("Cannot create identity partition sourced from different field in schema")) {
+                    continue;
+                }
+                throw e;
+            }
+        }
+        throw new IllegalArgumentException("Cannot resolve partition field: " + field);
+    }
+
+    public static void parsePartitionField(PartitionSpec.Builder builder, String field, String suffix)
+    {
+        boolean matched =
+                tryMatch(field, IDENTITY_PATTERN, match -> {
+                    // identity doesn't allow specifying an alias
+                    builder.identity(fromIdentifierToColumn(match.group()));
+                }) ||
+                tryMatch(field, YEAR_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.year(column, column + "_year" + suffix);
+                }) ||
+                tryMatch(field, MONTH_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.month(column, column + "_month" + suffix);
+                }) ||
+                tryMatch(field, DAY_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.day(column, column + "_day" + suffix);
+                }) ||
+                tryMatch(field, HOUR_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.hour(column, column + "_hour" + suffix);
+                }) ||
+                tryMatch(field, BUCKET_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.bucket(column, parseInt(match.group(2)), column + "_bucket" + suffix);
+                }) ||
+                tryMatch(field, TRUNCATE_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.truncate(column, parseInt(match.group(2)), column + "_trunc" + suffix);
+                }) ||
+                tryMatch(field, VOID_PATTERN, match -> {
+                    String column = fromIdentifierToColumn(match.group(1));
+                    builder.alwaysNull(column, column + "_null" + suffix);
+                });
         if (!matched) {
             throw new IllegalArgumentException("Invalid partition field declaration: " + field);
         }
+    }
+
+    public static String fromIdentifierToColumn(String identifier)
+    {
+        if (QUOTED_IDENTIFIER_PATTERN.matcher(identifier).matches()) {
+            return identifier.substring(1, identifier.length() - 1).replace("\"\"", "\"");
+        }
+        // Currently, all Iceberg columns are stored in lowercase in the Iceberg metadata files.
+        // Unquoted identifiers are canonicalized to lowercase here which is not according ANSI SQL spec.
+        // See https://github.com/trinodb/trino/issues/17
+        return identifier.toLowerCase(ENGLISH);
     }
 
     private static boolean tryMatch(CharSequence value, Pattern pattern, Consumer<MatchResult> match)
@@ -93,7 +158,7 @@ public final class PartitionFields
 
     private static String toPartitionField(PartitionSpec spec, PartitionField field)
     {
-        String name = spec.schema().findColumnName(field.sourceId());
+        String name = fromColumnToIdentifier(spec.schema().findColumnName(field.sourceId()));
         String transform = field.transform().toString();
 
         switch (transform) {
@@ -118,5 +183,18 @@ public final class PartitionFields
         }
 
         throw new UnsupportedOperationException("Unsupported partition transform: " + field);
+    }
+
+    private static String fromColumnToIdentifier(String column)
+    {
+        return quotedName(column);
+    }
+
+    public static String quotedName(String name)
+    {
+        if (UNQUOTED_IDENTIFIER_PATTERN.matcher(name).matches() && name.toLowerCase(ENGLISH).equals(name)) {
+            return name;
+        }
+        return '"' + name.replace("\"", "\"\"") + '"';
     }
 }

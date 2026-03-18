@@ -26,4 +26,21 @@ public interface EventListener
     default void splitCompleted(SplitCompletedEvent splitCompletedEvent)
     {
     }
+
+    /**
+     * Specify whether the plan included in QueryCompletedEvent should be anonymized or not
+     */
+    default boolean requiresAnonymizedPlan()
+    {
+        return false;
+    }
+
+    /**
+     * Shutdown the event listener by releasing any held resources such as
+     * threads, sockets, etc. After this method is called,
+     * no methods will be called on the event listener.
+     */
+    default void shutdown()
+    {
+    }
 }

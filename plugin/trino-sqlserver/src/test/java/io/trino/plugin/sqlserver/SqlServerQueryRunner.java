@@ -14,89 +14,111 @@
 package io.trino.plugin.sqlserver;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import io.airlift.log.Level;
 import io.airlift.log.Logger;
 import io.airlift.log.Logging;
-import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
-import io.trino.spi.security.Identity;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.tpch.TpchTable;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.testing.QueryAssertions.copyTpchTables;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.util.Objects.requireNonNull;
 
 public final class SqlServerQueryRunner
 {
     private SqlServerQueryRunner() {}
 
-    private static final String CATALOG = "sqlserver";
-
-    private static final String TEST_SCHEMA = "dbo";
-
-    public static QueryRunner createSqlServerQueryRunner(
-            TestingSqlServer testingSqlServer,
-            Map<String, String> extraProperties,
-            Map<String, String> connectorProperties,
-            Iterable<TpchTable<?>> tables)
-            throws Exception
-    {
-        DistributedQueryRunner queryRunner = DistributedQueryRunner.builder(createSession(testingSqlServer.getUsername()))
-                .setExtraProperties(extraProperties)
-                .build();
-        try {
-            queryRunner.installPlugin(new TpchPlugin());
-            queryRunner.createCatalog("tpch", "tpch");
-
-            connectorProperties = new HashMap<>(ImmutableMap.copyOf(connectorProperties));
-            connectorProperties.putIfAbsent("connection-url", testingSqlServer.getJdbcUrl());
-            connectorProperties.putIfAbsent("connection-user", testingSqlServer.getUsername());
-            connectorProperties.putIfAbsent("connection-password", testingSqlServer.getPassword());
-            connectorProperties.putIfAbsent("allow-drop-table", "true");
-
-            queryRunner.installPlugin(new SqlServerPlugin());
-            queryRunner.createCatalog(CATALOG, "sqlserver", connectorProperties);
-
-            copyTpchTables(queryRunner, "tpch", TINY_SCHEMA_NAME, createSession(testingSqlServer.getUsername()), tables);
-
-            return queryRunner;
-        }
-        catch (Throwable e) {
-            closeAllSuppress(e, queryRunner);
-            throw e;
-        }
+    static {
+        Logging logging = Logging.initialize();
+        logging.setLevel("com.microsoft.sqlserver.jdbc", Level.OFF);
     }
 
-    private static Session createSession(String username)
+    private static final Logger log = Logger.get(SqlServerQueryRunner.class);
+
+    public static final String CATALOG = "sqlserver";
+    private static final String TEST_SCHEMA = "dbo";
+
+    public static Builder builder(TestingSqlServer testingSqlServer)
     {
-        return testSessionBuilder()
-                .setCatalog(CATALOG)
-                .setSchema(TEST_SCHEMA)
-                .setIdentity(Identity.ofUser(username))
-                .build();
+        return new Builder()
+                .addConnectorProperties(Map.of(
+                        "connection-url", testingSqlServer.getJdbcUrl(),
+                        "connection-user", testingSqlServer.getUsername(),
+                        "connection-password", testingSqlServer.getPassword()));
+    }
+
+    public static final class Builder
+            extends DistributedQueryRunner.Builder<Builder>
+    {
+        private final Map<String, String> connectorProperties = new HashMap<>();
+        private List<TpchTable<?>> initialTables = ImmutableList.of();
+
+        private Builder()
+        {
+            super(testSessionBuilder()
+                    .setCatalog(CATALOG)
+                    .setSchema(TEST_SCHEMA)
+                    .build());
+        }
+
+        @CanIgnoreReturnValue
+        public Builder addConnectorProperties(Map<String, String> connectorProperties)
+        {
+            this.connectorProperties.putAll(requireNonNull(connectorProperties, "connectorProperties is null"));
+            return this;
+        }
+
+        public Builder setInitialTables(Iterable<TpchTable<?>> initialTables)
+        {
+            this.initialTables = ImmutableList.copyOf(requireNonNull(initialTables, "initialTables is null"));
+            return this;
+        }
+
+        @Override
+        public DistributedQueryRunner build()
+                throws Exception
+        {
+            DistributedQueryRunner queryRunner = super.build();
+            try {
+                queryRunner.installPlugin(new TpchPlugin());
+                queryRunner.createCatalog("tpch", "tpch");
+
+                queryRunner.installPlugin(new SqlServerPlugin());
+                queryRunner.createCatalog(CATALOG, "sqlserver", connectorProperties);
+                log.info("%s catalog properties: %s", CATALOG, connectorProperties);
+
+                copyTpchTables(queryRunner, "tpch", TINY_SCHEMA_NAME, initialTables);
+
+                return queryRunner;
+            }
+            catch (Throwable e) {
+                closeAllSuppress(e, queryRunner);
+                throw e;
+            }
+        }
     }
 
     public static void main(String[] args)
             throws Exception
     {
-        Logging.initialize();
-
         TestingSqlServer testingSqlServer = new TestingSqlServer();
 
         // SqlServer is using docker container so in case that shutdown hook is not called, developer can easily clean docker container on their own
         Runtime.getRuntime().addShutdownHook(new Thread(testingSqlServer::close));
 
-        DistributedQueryRunner queryRunner = (DistributedQueryRunner) createSqlServerQueryRunner(
-                testingSqlServer,
-                ImmutableMap.of("http-server.http.port", "8080"),
-                ImmutableMap.of(),
-                ImmutableList.of());
+        QueryRunner queryRunner = builder(testingSqlServer)
+                .addCoordinatorProperty("http-server.http.port", "8080")
+                .setInitialTables(TpchTable.getTables())
+                .build();
 
         Logger log = Logger.get(SqlServerQueryRunner.class);
         log.info("======== SERVER STARTED ========");

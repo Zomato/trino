@@ -17,9 +17,8 @@ import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.configuration.ConfigSecuritySensitive;
 import io.airlift.units.Duration;
-
-import javax.validation.constraints.Min;
-import javax.validation.constraints.NotNull;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
 
 import java.util.concurrent.TimeUnit;
 
@@ -40,7 +39,7 @@ public class AccumuloConfig
     private String zooKeepers;
     private String username;
     private String password;
-    private String zkMetadataRoot = "/presto-accumulo";
+    private String zkMetadataRoot = "/trino-accumulo";
     private int cardinalityCacheSize = 100_000;
     private Duration cardinalityCacheExpiration = new Duration(5, TimeUnit.MINUTES);
 
@@ -109,12 +108,12 @@ public class AccumuloConfig
 
     @Config(ZOOKEEPER_METADATA_ROOT)
     @ConfigDescription("Sets the root znode for metadata storage")
-    public void setZkMetadataRoot(String zkMetadataRoot)
+    public AccumuloConfig setZkMetadataRoot(String zkMetadataRoot)
     {
         this.zkMetadataRoot = zkMetadataRoot;
+        return this;
     }
 
-    @NotNull
     @Min(1)
     public int getCardinalityCacheSize()
     {
@@ -123,9 +122,10 @@ public class AccumuloConfig
 
     @Config(CARDINALITY_CACHE_SIZE)
     @ConfigDescription("Sets the cardinality cache size")
-    public void setCardinalityCacheSize(int cardinalityCacheSize)
+    public AccumuloConfig setCardinalityCacheSize(int cardinalityCacheSize)
     {
         this.cardinalityCacheSize = cardinalityCacheSize;
+        return this;
     }
 
     @NotNull
@@ -136,8 +136,9 @@ public class AccumuloConfig
 
     @Config(CARDINALITY_CACHE_EXPIRE_DURATION)
     @ConfigDescription("Sets the cardinality cache expiration")
-    public void setCardinalityCacheExpiration(Duration cardinalityCacheExpiration)
+    public AccumuloConfig setCardinalityCacheExpiration(Duration cardinalityCacheExpiration)
     {
         this.cardinalityCacheExpiration = cardinalityCacheExpiration;
+        return this;
     }
 }

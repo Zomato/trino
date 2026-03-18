@@ -14,9 +14,7 @@
 package io.trino.operator.join;
 
 import com.google.common.collect.ImmutableList;
-import io.trino.execution.Lifespan;
 import io.trino.operator.DriverContext;
-import io.trino.operator.PipelineExecutionStrategy;
 import io.trino.operator.TaskContext;
 import io.trino.operator.join.NestedLoopBuildOperator.NestedLoopBuildOperatorFactory;
 import io.trino.operator.project.PageProcessor;
@@ -24,9 +22,11 @@ import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -38,24 +38,25 @@ import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestNestedLoopBuildOperator
 {
     private ExecutorService executor;
     private ScheduledExecutorService scheduledExecutor;
 
-    @BeforeClass
+    @BeforeAll
     public void setUp()
     {
         executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
         scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
     {
         executor.shutdownNow();
@@ -70,16 +71,14 @@ public class TestNestedLoopBuildOperator
         List<Type> buildTypes = ImmutableList.of(BIGINT);
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                 false,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                lifespan -> new NestedLoopJoinPagesSupplier(),
+                new NestedLoopJoinPagesSupplier(),
                 buildTypes);
         NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
         NestedLoopBuildOperator nestedLoopBuildOperator = (NestedLoopBuildOperator) nestedLoopBuildOperatorFactory.createOperator(driverContext);
-        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge(Lifespan.taskWide());
+        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
 
-        assertFalse(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isFalse();
 
         // build pages
         Page buildPage1 = new Page(3, createLongSequenceBlock(11, 14));
@@ -91,12 +90,12 @@ public class TestNestedLoopBuildOperator
         nestedLoopBuildOperator.addInput(buildPage2);
         nestedLoopBuildOperator.finish();
 
-        assertTrue(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isTrue();
         List<Page> buildPages = nestedLoopJoinBridge.getPagesFuture().get().getPages();
 
-        assertEquals(buildPages.get(0), buildPage1);
-        assertEquals(buildPages.get(1), buildPage2);
-        assertEquals(buildPages.size(), 2);
+        assertThat(buildPages.get(0)).isEqualTo(buildPage1);
+        assertThat(buildPages.get(1)).isEqualTo(buildPage2);
+        assertThat(buildPages.size()).isEqualTo(2);
     }
 
     @Test
@@ -107,16 +106,14 @@ public class TestNestedLoopBuildOperator
         List<Type> buildTypes = ImmutableList.of();
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                 false,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                lifespan -> new NestedLoopJoinPagesSupplier(),
+                new NestedLoopJoinPagesSupplier(),
                 buildTypes);
         NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
         NestedLoopBuildOperator nestedLoopBuildOperator = (NestedLoopBuildOperator) nestedLoopBuildOperatorFactory.createOperator(driverContext);
-        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge(Lifespan.taskWide());
+        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
 
-        assertFalse(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isFalse();
 
         // build pages
         Page buildPage1 = new Page(3);
@@ -128,11 +125,11 @@ public class TestNestedLoopBuildOperator
         nestedLoopBuildOperator.addInput(buildPage2);
         nestedLoopBuildOperator.finish();
 
-        assertTrue(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isTrue();
         List<Page> buildPages = nestedLoopJoinBridge.getPagesFuture().get().getPages();
 
-        assertEquals(buildPages.size(), 1);
-        assertEquals(buildPages.get(0).getPositionCount(), 3003);
+        assertThat(buildPages.size()).isEqualTo(1);
+        assertThat(buildPages.get(0).getPositionCount()).isEqualTo(3003);
     }
 
     @Test
@@ -143,16 +140,14 @@ public class TestNestedLoopBuildOperator
         List<Type> buildTypes = ImmutableList.of();
         JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                 false,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                PipelineExecutionStrategy.UNGROUPED_EXECUTION,
-                lifespan -> new NestedLoopJoinPagesSupplier(),
+                new NestedLoopJoinPagesSupplier(),
                 buildTypes);
         NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(3, new PlanNodeId("test"), nestedLoopJoinBridgeManager);
         DriverContext driverContext = taskContext.addPipelineContext(0, true, true, false).addDriverContext();
         NestedLoopBuildOperator nestedLoopBuildOperator = (NestedLoopBuildOperator) nestedLoopBuildOperatorFactory.createOperator(driverContext);
-        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge(Lifespan.taskWide());
+        NestedLoopJoinBridge nestedLoopJoinBridge = nestedLoopJoinBridgeManager.getJoinBridge();
 
-        assertFalse(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isFalse();
 
         // build pages
         Page massivePage = new Page(PageProcessor.MAX_BATCH_SIZE + 100);
@@ -160,11 +155,11 @@ public class TestNestedLoopBuildOperator
         nestedLoopBuildOperator.addInput(massivePage);
         nestedLoopBuildOperator.finish();
 
-        assertTrue(nestedLoopJoinBridge.getPagesFuture().isDone());
+        assertThat(nestedLoopJoinBridge.getPagesFuture().isDone()).isTrue();
         List<Page> buildPages = nestedLoopJoinBridge.getPagesFuture().get().getPages();
-        assertEquals(buildPages.size(), 2);
-        assertEquals(buildPages.get(0).getPositionCount(), PageProcessor.MAX_BATCH_SIZE);
-        assertEquals(buildPages.get(1).getPositionCount(), 100);
+        assertThat(buildPages.size()).isEqualTo(2);
+        assertThat(buildPages.get(0).getPositionCount()).isEqualTo(PageProcessor.MAX_BATCH_SIZE);
+        assertThat(buildPages.get(1).getPositionCount()).isEqualTo(100);
     }
 
     private TaskContext createTaskContext()

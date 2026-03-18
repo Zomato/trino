@@ -19,26 +19,33 @@ import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.http.client.testing.TestingResponse;
+import io.airlift.slice.Slice;
 import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
-import io.trino.execution.buffer.PagesSerde;
-import io.trino.execution.buffer.SerializedPage;
+import io.trino.FeaturesConfig.DataIntegrityVerification;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
+import io.trino.execution.buffer.PageDeserializer;
+import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.execution.buffer.TestingPagesSerdeFactory;
 import io.trino.operator.HttpPageBufferClient.ClientCallback;
 import io.trino.spi.HostAddress;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.RunLengthEncodedBlock;
-import io.trino.sql.analyzer.FeaturesConfig.DataIntegrityVerification;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -57,7 +64,6 @@ import static io.airlift.testing.Assertions.assertContains;
 import static io.airlift.testing.Assertions.assertInstanceOf;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.TrinoMediaTypes.TRINO_PAGES;
-import static io.trino.execution.buffer.TestingPagesSerdeFactory.testingPagesSerde;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_LOCAL_MEMORY_LIMIT;
 import static io.trino.spi.StandardErrorCode.PAGE_TOO_LARGE;
 import static io.trino.spi.StandardErrorCode.PAGE_TRANSPORT_ERROR;
@@ -65,24 +71,27 @@ import static io.trino.spi.StandardErrorCode.PAGE_TRANSPORT_TIMEOUT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.util.Failures.WORKER_NODE_ERROR;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestHttpPageBufferClient
 {
     private ScheduledExecutorService scheduler;
     private ExecutorService pageBufferClientCallbackExecutor;
 
-    private static final PagesSerde PAGES_SERDE = testingPagesSerde();
+    private static final TaskId TASK_ID = new TaskId(new StageId("query", 0), 0, 0);
 
-    @BeforeClass
+    @BeforeAll
     public void setUp()
     {
         scheduler = newScheduledThreadPool(4, daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
         pageBufferClientCallbackExecutor = Executors.newSingleThreadExecutor();
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
     {
         if (scheduler != null) {
@@ -116,6 +125,7 @@ public class TestHttpPageBufferClient
                 expectedMaxSize,
                 new Duration(1, TimeUnit.MINUTES),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -129,10 +139,10 @@ public class TestHttpPageBufferClient
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
 
-        assertEquals(callback.getPages().size(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(1);
         assertPageEquals(expectedPage, callback.getPages().get(0));
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
         assertStatus(client, location, "queued", 1, 1, 1, 0, "not scheduled");
 
         // fetch no data and verify
@@ -140,9 +150,9 @@ public class TestHttpPageBufferClient
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
 
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
         assertStatus(client, location, "queued", 1, 2, 2, 0, "not scheduled");
 
         // fetch two more pages and verify
@@ -152,12 +162,12 @@ public class TestHttpPageBufferClient
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
 
-        assertEquals(callback.getPages().size(), 2);
+        assertThat(callback.getPages().size()).isEqualTo(2);
         assertPageEquals(expectedPage, callback.getPages().get(0));
         assertPageEquals(expectedPage, callback.getPages().get(1));
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(0);
         callback.resetStats();
         assertStatus(client, location, "queued", 3, 3, 3, 0, "not scheduled");
 
@@ -168,18 +178,18 @@ public class TestHttpPageBufferClient
         requestComplete.await(10, TimeUnit.SECONDS);
 
         // get the buffer complete signal
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
 
         // schedule the delete call to the buffer
         callback.resetStats();
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getFinishedBuffers(), 1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(1);
 
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 0);
-        assertEquals(callback.getFailedBuffers(), 0);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(0);
 
         assertStatus(client, location, "closed", 3, 5, 5, 0, "not scheduled");
     }
@@ -204,6 +214,7 @@ public class TestHttpPageBufferClient
                 DataSize.of(10, MEGABYTE),
                 new Duration(1, TimeUnit.MINUTES),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -214,7 +225,7 @@ public class TestHttpPageBufferClient
         client.scheduleRequest();
         beforeRequest.await(10, TimeUnit.SECONDS);
         assertStatus(client, location, "running", 0, 1, 0, 0, "PROCESSING_REQUEST");
-        assertEquals(client.isRunning(), true);
+        assertThat(client.isRunning()).isEqualTo(true);
         afterRequest.await(10, TimeUnit.SECONDS);
 
         requestComplete.await(10, TimeUnit.SECONDS);
@@ -247,6 +258,7 @@ public class TestHttpPageBufferClient
                 DataSize.of(10, MEGABYTE),
                 new Duration(1, TimeUnit.MINUTES),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -258,10 +270,10 @@ public class TestHttpPageBufferClient
         processor.setResponse(new TestingResponse(HttpStatus.NOT_FOUND, ImmutableListMultimap.of(CONTENT_TYPE, TRINO_PAGES), new byte[0]));
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertInstanceOf(callback.getFailure(), PageTransportErrorException.class);
         assertContains(callback.getFailure().getMessage(), "Expected response code to be 200, but was 404");
         assertStatus(client, location, "queued", 0, 1, 1, 1, "not scheduled");
@@ -271,10 +283,10 @@ public class TestHttpPageBufferClient
         processor.setResponse(new TestingResponse(HttpStatus.OK, ImmutableListMultimap.of(CONTENT_TYPE, "INVALID_TYPE"), new byte[0]));
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertInstanceOf(callback.getFailure(), PageTransportErrorException.class);
         assertContains(callback.getFailure().getMessage(), "Expected application/x-trino-pages response from server but got INVALID_TYPE");
         assertStatus(client, location, "queued", 0, 2, 2, 2, "not scheduled");
@@ -284,15 +296,16 @@ public class TestHttpPageBufferClient
         processor.setResponse(new TestingResponse(HttpStatus.OK, ImmutableListMultimap.of(CONTENT_TYPE, "text/plain"), new byte[0]));
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertInstanceOf(callback.getFailure(), PageTransportErrorException.class);
         assertContains(callback.getFailure().getMessage(), "Expected application/x-trino-pages response from server but got text/plain");
         assertStatus(client, location, "queued", 0, 3, 3, 3, "not scheduled");
 
         // close client and verify
+        processor.setResponse(new TestingResponse(HttpStatus.NO_CONTENT, ImmutableListMultimap.of(), new byte[0]));
         client.close();
         requestComplete.await(10, TimeUnit.SECONDS);
         assertStatus(client, location, "closed", 0, 3, 4, 3, "not scheduled");
@@ -318,6 +331,7 @@ public class TestHttpPageBufferClient
                 DataSize.of(10, MEGABYTE),
                 new Duration(1, TimeUnit.MINUTES),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -329,19 +343,19 @@ public class TestHttpPageBufferClient
         client.scheduleRequest();
         beforeRequest.await(10, TimeUnit.SECONDS);
         assertStatus(client, location, "running", 0, 1, 0, 0, "PROCESSING_REQUEST");
-        assertEquals(client.isRunning(), true);
+        assertThat(client.isRunning()).isEqualTo(true);
         // request is pending, now close it
         client.close();
 
         try {
             requestComplete.await(10, TimeUnit.SECONDS);
         }
-        catch (BrokenBarrierException ignored) {
+        catch (BrokenBarrierException _) {
         }
         try {
             afterRequest.await(10, TimeUnit.SECONDS);
         }
-        catch (BrokenBarrierException ignored) {
+        catch (BrokenBarrierException _) {
             afterRequest.reset();
         }
         // client.close() triggers a DELETE request, so wait for it to finish
@@ -358,7 +372,7 @@ public class TestHttpPageBufferClient
         TestingTicker ticker = new TestingTicker();
         AtomicReference<Duration> tickerIncrement = new AtomicReference<>(new Duration(0, TimeUnit.SECONDS));
 
-        TestingHttpClient.Processor processor = (input) -> {
+        TestingHttpClient.Processor processor = input -> {
             Duration delta = tickerIncrement.get();
             ticker.increment(delta.toMillis(), TimeUnit.MILLISECONDS);
             throw new RuntimeException("Foo");
@@ -375,6 +389,7 @@ public class TestHttpPageBufferClient
                 DataSize.of(10, MEGABYTE),
                 new Duration(30, TimeUnit.SECONDS),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -387,10 +402,10 @@ public class TestHttpPageBufferClient
         // this starts the error stopwatch
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 0);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(0);
         assertStatus(client, location, "queued", 0, 1, 1, 1, "not scheduled");
 
         // advance time forward, but not enough to fail the client
@@ -399,10 +414,10 @@ public class TestHttpPageBufferClient
         // verify that the client has not failed
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 2);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 0);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(2);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(0);
         assertStatus(client, location, "queued", 0, 2, 2, 2, "not scheduled");
 
         // advance time forward beyond the minimum error duration
@@ -411,10 +426,10 @@ public class TestHttpPageBufferClient
         // verify that the client has failed
         client.scheduleRequest();
         requestComplete.await(10, TimeUnit.SECONDS);
-        assertEquals(callback.getPages().size(), 0);
-        assertEquals(callback.getCompletedRequests(), 3);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 1);
+        assertThat(callback.getPages().size()).isEqualTo(0);
+        assertThat(callback.getCompletedRequests()).isEqualTo(3);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(1);
         assertInstanceOf(callback.getFailure(), PageTransportTimeoutException.class);
         assertContains(callback.getFailure().getMessage(), WORKER_NODE_ERROR + " (http://localhost:8080/0 - 3 failures, failure duration 31.00s, total failed request time 31.00s)");
         assertStatus(client, location, "queued", 0, 3, 3, 3, "not scheduled");
@@ -423,9 +438,36 @@ public class TestHttpPageBufferClient
     @Test
     public void testErrorCodes()
     {
-        assertEquals(new PageTooLargeException().getErrorCode(), PAGE_TOO_LARGE.toErrorCode());
-        assertEquals(new PageTransportErrorException(HostAddress.fromParts("127.0.0.1", 8080), "").getErrorCode(), PAGE_TRANSPORT_ERROR.toErrorCode());
-        assertEquals(new PageTransportTimeoutException(HostAddress.fromParts("127.0.0.1", 8080), "", null).getErrorCode(), PAGE_TRANSPORT_TIMEOUT.toErrorCode());
+        assertThat(new PageTooLargeException().getErrorCode()).isEqualTo(PAGE_TOO_LARGE.toErrorCode());
+        assertThat(new PageTransportErrorException(HostAddress.fromParts("127.0.0.1", 8080), "").getErrorCode()).isEqualTo(PAGE_TRANSPORT_ERROR.toErrorCode());
+        assertThat(new PageTransportTimeoutException(HostAddress.fromParts("127.0.0.1", 8080), "", null).getErrorCode()).isEqualTo(PAGE_TRANSPORT_TIMEOUT.toErrorCode());
+    }
+
+    @Test
+    public void testAverageSizeOfRequest()
+    {
+        HttpPageBufferClient client = new HttpPageBufferClient(
+                "localhost",
+                new TestingHttpClient(new MockExchangeRequestProcessor(DataSize.of(10, MEGABYTE)), scheduler),
+                DataIntegrityVerification.ABORT,
+                DataSize.of(10, MEGABYTE),
+                new Duration(30, TimeUnit.SECONDS),
+                true,
+                TASK_ID,
+                URI.create("http://localhost:8080"),
+                new TestingClientCallback(new CyclicBarrier(1)),
+                scheduler,
+                new TestingTicker(),
+                pageBufferClientCallbackExecutor);
+
+        assertThat(client.getAverageRequestSizeInBytes()).isEqualTo(0);
+
+        client.requestSucceeded(0);
+        assertThat(client.getAverageRequestSizeInBytes()).isEqualTo(0);
+
+        client.requestSucceeded(1000);
+        client.requestSucceeded(800);
+        assertThat(client.getAverageRequestSizeInBytes()).isEqualTo(600);
     }
 
     @Test
@@ -443,7 +485,7 @@ public class TestHttpPageBufferClient
         TestingClientCallback callback = new TestingClientCallback(requestComplete)
         {
             @Override
-            public boolean addPages(HttpPageBufferClient client, List<SerializedPage> pages)
+            public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
             {
                 addPagesCalled.set(true);
                 throw expectedException;
@@ -457,6 +499,7 @@ public class TestHttpPageBufferClient
                 DataSize.of(10, MEGABYTE),
                 new Duration(30, TimeUnit.SECONDS),
                 true,
+                TASK_ID,
                 location,
                 callback,
                 scheduler,
@@ -469,13 +512,13 @@ public class TestHttpPageBufferClient
         requestComplete.await(10, TimeUnit.SECONDS);
 
         // addPages was called
-        assertTrue(addPagesCalled.get());
+        assertThat(addPagesCalled.get()).isTrue();
 
         // Memory exceeded failure is reported
-        assertEquals(callback.getCompletedRequests(), 1);
-        assertEquals(callback.getFinishedBuffers(), 0);
-        assertEquals(callback.getFailedBuffers(), 1);
-        assertEquals(callback.getFailure(), expectedException);
+        assertThat(callback.getCompletedRequests()).isEqualTo(1);
+        assertThat(callback.getFinishedBuffers()).isEqualTo(0);
+        assertThat(callback.getFailedBuffers()).isEqualTo(1);
+        assertThat(callback.getFailure()).isEqualTo(expectedException);
     }
 
     private static void assertStatus(
@@ -488,26 +531,40 @@ public class TestHttpPageBufferClient
             String httpRequestState)
     {
         PageBufferClientStatus actualStatus = client.getStatus();
-        assertEquals(actualStatus.getUri(), location);
-        assertEquals(actualStatus.getState(), status, "status");
-        assertEquals(actualStatus.getPagesReceived(), pagesReceived, "pagesReceived");
-        assertEquals(actualStatus.getRequestsScheduled(), requestsScheduled, "requestsScheduled");
-        assertEquals(actualStatus.getRequestsCompleted(), requestsCompleted, "requestsCompleted");
-        assertEquals(actualStatus.getRequestsFailed(), requestsFailed, "requestsFailed");
-        assertEquals(actualStatus.getHttpRequestState(), httpRequestState, "httpRequestState");
+        assertThat(actualStatus.getUri()).isEqualTo(location);
+        assertThat(actualStatus.getState())
+                .describedAs("status")
+                .isEqualTo(status);
+        assertThat(actualStatus.getPagesReceived())
+                .describedAs("pagesReceived")
+                .isEqualTo(pagesReceived);
+        assertThat(actualStatus.getRequestsScheduled())
+                .describedAs("requestsScheduled")
+                .isEqualTo(requestsScheduled);
+        assertThat(actualStatus.getRequestsCompleted())
+                .describedAs("requestsCompleted")
+                .isEqualTo(requestsCompleted);
+        assertThat(actualStatus.getRequestsFailed())
+                .describedAs("requestsFailed")
+                .isEqualTo(requestsFailed);
+        assertThat(actualStatus.getHttpRequestState())
+                .describedAs("httpRequestState")
+                .isEqualTo(httpRequestState);
     }
 
     private static void assertPageEquals(Page expectedPage, Page actualPage)
     {
-        assertEquals(actualPage.getPositionCount(), expectedPage.getPositionCount());
-        assertEquals(actualPage.getChannelCount(), expectedPage.getChannelCount());
+        assertThat(actualPage.getPositionCount()).isEqualTo(expectedPage.getPositionCount());
+        assertThat(actualPage.getChannelCount()).isEqualTo(expectedPage.getChannelCount());
     }
 
     private static class TestingClientCallback
             implements ClientCallback
     {
+        private final PagesSerdeFactory serdeFactory = new TestingPagesSerdeFactory();
+
         private final CyclicBarrier done;
-        private final List<SerializedPage> pages = Collections.synchronizedList(new ArrayList<>());
+        private final List<Slice> pages = Collections.synchronizedList(new ArrayList<>());
         private final AtomicInteger completedRequests = new AtomicInteger();
         private final AtomicInteger finishedBuffers = new AtomicInteger();
         private final AtomicInteger failedBuffers = new AtomicInteger();
@@ -520,8 +577,9 @@ public class TestHttpPageBufferClient
 
         public List<Page> getPages()
         {
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
             return pages.stream()
-                    .map(PAGES_SERDE::deserialize)
+                    .map(deserializer::deserialize)
                     .collect(Collectors.toList());
         }
 
@@ -546,7 +604,7 @@ public class TestHttpPageBufferClient
         }
 
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<SerializedPage> pages)
+        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
         {
             this.pages.addAll(pages);
             return true;

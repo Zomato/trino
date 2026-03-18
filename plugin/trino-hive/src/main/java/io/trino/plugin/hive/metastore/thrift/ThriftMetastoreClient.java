@@ -13,28 +13,30 @@
  */
 package io.trino.plugin.hive.metastore.thrift;
 
-import io.trino.plugin.hive.acid.AcidOperation;
-import org.apache.hadoop.hive.metastore.api.ColumnStatisticsObj;
-import org.apache.hadoop.hive.metastore.api.Database;
-import org.apache.hadoop.hive.metastore.api.EnvironmentContext;
-import org.apache.hadoop.hive.metastore.api.FieldSchema;
-import org.apache.hadoop.hive.metastore.api.HiveObjectPrivilege;
-import org.apache.hadoop.hive.metastore.api.HiveObjectRef;
-import org.apache.hadoop.hive.metastore.api.LockRequest;
-import org.apache.hadoop.hive.metastore.api.LockResponse;
-import org.apache.hadoop.hive.metastore.api.Partition;
-import org.apache.hadoop.hive.metastore.api.PrincipalType;
-import org.apache.hadoop.hive.metastore.api.PrivilegeBag;
-import org.apache.hadoop.hive.metastore.api.Role;
-import org.apache.hadoop.hive.metastore.api.RolePrincipalGrant;
-import org.apache.hadoop.hive.metastore.api.Table;
-import org.apache.hadoop.hive.metastore.api.TxnToWriteId;
+import io.trino.hive.thrift.metastore.ColumnStatisticsObj;
+import io.trino.hive.thrift.metastore.DataOperationType;
+import io.trino.hive.thrift.metastore.Database;
+import io.trino.hive.thrift.metastore.EnvironmentContext;
+import io.trino.hive.thrift.metastore.FieldSchema;
+import io.trino.hive.thrift.metastore.Function;
+import io.trino.hive.thrift.metastore.HiveObjectPrivilege;
+import io.trino.hive.thrift.metastore.HiveObjectRef;
+import io.trino.hive.thrift.metastore.LockRequest;
+import io.trino.hive.thrift.metastore.LockResponse;
+import io.trino.hive.thrift.metastore.Partition;
+import io.trino.hive.thrift.metastore.PrincipalType;
+import io.trino.hive.thrift.metastore.PrivilegeBag;
+import io.trino.hive.thrift.metastore.Role;
+import io.trino.hive.thrift.metastore.RolePrincipalGrant;
+import io.trino.hive.thrift.metastore.Table;
+import io.trino.hive.thrift.metastore.TableMeta;
+import io.trino.hive.thrift.metastore.TxnToWriteId;
 import org.apache.thrift.TException;
 
 import java.io.Closeable;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 
 public interface ThriftMetastoreClient
         extends Closeable
@@ -48,13 +50,7 @@ public interface ThriftMetastoreClient
     Database getDatabase(String databaseName)
             throws TException;
 
-    List<String> getAllTables(String databaseName)
-            throws TException;
-
-    List<String> getTableNamesByFilter(String databaseName, String filter)
-            throws TException;
-
-    List<String> getTableNamesByType(String databaseName, String tableType)
+    List<TableMeta> getTableMeta(String databaseName)
             throws TException;
 
     void createDatabase(Database database)
@@ -76,9 +72,6 @@ public interface ThriftMetastoreClient
             throws TException;
 
     Table getTable(String databaseName, String tableName)
-            throws TException;
-
-    Table getTableWithCapabilities(String databaseName, String tableName)
             throws TException;
 
     List<FieldSchema> getFields(String databaseName, String tableName)
@@ -141,16 +134,13 @@ public interface ThriftMetastoreClient
     boolean grantPrivileges(PrivilegeBag privilegeBag)
             throws TException;
 
-    boolean revokePrivileges(PrivilegeBag privilegeBag)
+    boolean revokePrivileges(PrivilegeBag privilegeBag, boolean revokeGrantOption)
             throws TException;
 
     void grantRole(String role, String granteeName, PrincipalType granteeType, String grantorName, PrincipalType grantorType, boolean grantOption)
             throws TException;
 
     void revokeRole(String role, String granteeName, PrincipalType granteeType, boolean grantOption)
-            throws TException;
-
-    List<RolePrincipalGrant> listGrantedPrincipals(String role)
             throws TException;
 
     List<RolePrincipalGrant> listRoleGrants(String name, PrincipalType principalType)
@@ -198,15 +188,27 @@ public interface ThriftMetastoreClient
         throw new UnsupportedOperationException();
     }
 
-    void updateTableWriteId(String dbName, String tableName, long transactionId, long writeId, OptionalLong rowCountChange)
-            throws TException;
-
     void alterPartitions(String dbName, String tableName, List<Partition> partitions, long writeId)
             throws TException;
 
-    void addDynamicPartitions(String dbName, String tableName, List<String> partitionNames, long transactionId, long writeId, AcidOperation operation)
+    void addDynamicPartitions(String dbName, String tableName, List<String> partitionNames, long transactionId, long writeId, DataOperationType operation)
             throws TException;
 
     void alterTransactionalTable(Table table, long transactionId, long writeId, EnvironmentContext context)
+            throws TException;
+
+    Function getFunction(String databaseName, String functionName)
+            throws TException;
+
+    Collection<String> getFunctions(String databaseName, String functionNamePattern)
+            throws TException;
+
+    void createFunction(Function function)
+            throws TException;
+
+    void alterFunction(Function function)
+            throws TException;
+
+    void dropFunction(String databaseName, String functionName)
             throws TException;
 }

@@ -14,13 +14,14 @@
 package io.trino.operator.window.matcher;
 
 import io.airlift.slice.SizeOf;
-import org.openjdk.jol.info.ClassLayout;
 
 import java.util.Arrays;
 
-class IntList
+import static io.airlift.slice.SizeOf.instanceSize;
+
+public class IntList
 {
-    private static final int INSTANCE_SIZE = ClassLayout.parseClass(IntList.class).instanceSize();
+    private static final int INSTANCE_SIZE = instanceSize(IntList.class);
 
     private int[] values;
     private int next;

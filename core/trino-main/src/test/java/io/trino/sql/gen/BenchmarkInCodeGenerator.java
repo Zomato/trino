@@ -17,17 +17,21 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.jmh.Benchmarks;
+import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.project.PageProcessor;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.relational.RowExpression;
 import io.trino.sql.relational.SpecialForm;
+import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -39,16 +43,16 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
-import org.testng.annotations.Test;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
-import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.metadata.FunctionManager.createTestingFunctionManager;
 import static io.trino.metadata.MetadataManager.createTestMetadataManager;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -66,7 +70,6 @@ import static org.openjdk.jmh.annotations.Mode.AverageTime;
 @Warmup(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @Measurement(iterations = 6, time = 500, timeUnit = TimeUnit.MILLISECONDS)
 @BenchmarkMode(AverageTime)
-@SuppressWarnings({"FieldMayBeFinal", "FieldCanBeLocal"})
 public class BenchmarkInCodeGenerator
 {
     @State(Scope.Thread)
@@ -81,8 +84,12 @@ public class BenchmarkInCodeGenerator
         @Param({"0.0", "0.05", "0.50", "1.0"})
         private double hitRate;
 
+        @Param({"true", "false"})
+        public boolean columnarEvaluationEnabled;
+
         private Page inputPage;
         private PageProcessor processor;
+        @SuppressWarnings("FieldCanBeLocal")
         private Type trinoType;
 
         @Setup
@@ -173,12 +180,24 @@ public class BenchmarkInCodeGenerator
             Metadata metadata = createTestMetadataManager();
 
             List<ResolvedFunction> functionalDependencies = ImmutableList.of(
-                    metadata.resolveOperator(TEST_SESSION, OperatorType.EQUAL, ImmutableList.of(trinoType, trinoType)),
-                    metadata.resolveOperator(TEST_SESSION, OperatorType.HASH_CODE, ImmutableList.of(trinoType)),
-                    metadata.resolveOperator(TEST_SESSION, OperatorType.INDETERMINATE, ImmutableList.of(trinoType)));
+                    metadata.resolveOperator(OperatorType.EQUAL, ImmutableList.of(trinoType, trinoType)),
+                    metadata.resolveOperator(OperatorType.HASH_CODE, ImmutableList.of(trinoType)),
+                    metadata.resolveOperator(OperatorType.INDETERMINATE, ImmutableList.of(trinoType)));
             RowExpression filter = new SpecialForm(IN, BOOLEAN, arguments, functionalDependencies);
 
-            processor = new ExpressionCompiler(metadata, new PageFunctionCompiler(metadata, 0)).compilePageProcessor(Optional.of(filter), ImmutableList.of(project)).get();
+            FunctionManager functionManager = createTestingFunctionManager();
+            processor = new ExpressionCompiler(
+                    functionManager,
+                    new PageFunctionCompiler(functionManager, 0),
+                    new ColumnarFilterCompiler(functionManager, 0))
+                    .compilePageProcessor(
+                            columnarEvaluationEnabled,
+                            Optional.of(filter),
+                            Optional.empty(),
+                            ImmutableList.of(project),
+                            Optional.empty(),
+                            OptionalInt.empty())
+                    .apply(DynamicFilter.EMPTY);
         }
     }
 
@@ -196,9 +215,12 @@ public class BenchmarkInCodeGenerator
     @Test
     public void testBenchmarkInCodeGenerator()
     {
-        BenchmarkData benchmarkData = new BenchmarkData();
-        benchmarkData.setup();
-        benchmark(benchmarkData);
+        for (boolean columnarEvaluationEnabled : ImmutableList.of(true, false)) {
+            BenchmarkData benchmarkData = new BenchmarkData();
+            benchmarkData.columnarEvaluationEnabled = columnarEvaluationEnabled;
+            benchmarkData.setup();
+            benchmark(benchmarkData);
+        }
     }
 
     public static void main(String[] args)

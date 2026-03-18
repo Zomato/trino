@@ -13,6 +13,8 @@
  */
 package io.trino.testing;
 
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import com.google.common.io.Resources;
 
 import java.io.IOException;
@@ -20,33 +22,48 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.Properties;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Strings.isNullOrEmpty;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
-public class TestingProperties
+public final class TestingProperties
 {
-    public static final TestingProperties INSTANCE = new TestingProperties("trino-testing.properties");
+    private TestingProperties() {}
 
-    private Properties properties = new Properties();
-
-    public TestingProperties(String resourceName)
-    {
+    private static final Supplier<Properties> properties = Suppliers.memoize(() -> {
+        Properties properties = new Properties();
         try {
-            try (InputStream stream = Resources.getResource(resourceName).openStream()) {
+            try (InputStream stream = Resources.getResource("trino-testing.properties").openStream()) {
                 properties.load(stream);
             }
+
+            return properties;
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    });
+
+    public static String getProjectVersion()
+    {
+        return getProjectProperty("project.version");
     }
 
-    public String getProjectVersion()
+    public static String getDockerImagesVersion()
     {
-        return requireNonNull(properties.getProperty("project.version"), "project.version is null");
+        return getProjectProperty("docker.images.version");
     }
 
-    public String getDockerImagesVersion()
+    private static String getProjectProperty(String name)
     {
-        return requireNonNull(properties.getProperty("docker.images.version"), "docker.images.version is null");
+        return requireNonNull(properties.get().getProperty(name), name + " is null");
+    }
+
+    public static String requiredNonEmptySystemProperty(String propertyName)
+    {
+        String value = System.getProperty(propertyName);
+        checkArgument(!isNullOrEmpty(value), format("System property %s must be non-empty", propertyName));
+        return value;
     }
 }

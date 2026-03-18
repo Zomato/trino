@@ -20,11 +20,21 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
-import io.trino.spi.block.SingleRowBlock;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
+import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Comparison;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.Row;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DistinctLimitNode;
@@ -45,11 +55,6 @@ import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.tree.ComparisonExpression;
-import io.trino.sql.tree.Expression;
-import io.trino.sql.tree.NodeRef;
-import io.trino.sql.tree.Row;
-import io.trino.sql.tree.SymbolReference;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -60,19 +65,19 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
-import static io.trino.sql.ExpressionUtils.combineConjuncts;
-import static io.trino.sql.ExpressionUtils.expressionOrNullSymbols;
-import static io.trino.sql.ExpressionUtils.extractConjuncts;
-import static io.trino.sql.ExpressionUtils.filterDeterministicConjuncts;
-import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
-import static io.trino.sql.tree.ComparisonExpression.Operator.EQUAL;
+import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.Comparison.Operator.EQUAL;
+import static io.trino.sql.ir.IrUtils.combineConjuncts;
+import static io.trino.sql.ir.IrUtils.expressionOrNullSymbols;
+import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
+import static io.trino.sql.ir.optimizer.IrExpressionOptimizer.newOptimizer;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -87,53 +92,54 @@ public class EffectivePredicateExtractor
 
     private static final Function<Map.Entry<Symbol, ? extends Expression>, Expression> ENTRY_TO_EQUALITY =
             entry -> {
-                SymbolReference reference = entry.getKey().toSymbolReference();
+                Reference reference = entry.getKey().toSymbolReference();
                 Expression expression = entry.getValue();
+
+                if (expression instanceof Constant constant && constant.value() == null) {
+                    return new IsNull(reference);
+                }
+
                 // TODO: this is not correct with respect to NULLs ('reference IS NULL' would be correct, rather than 'reference = NULL')
                 // TODO: switch this to 'IS NOT DISTINCT FROM' syntax when EqualityInference properly supports it
-                return new ComparisonExpression(EQUAL, reference, expression);
+                return new Comparison(EQUAL, reference, expression);
             };
 
-    private final DomainTranslator domainTranslator;
-    private final Metadata metadata;
+    private final PlannerContext plannerContext;
     private final boolean useTableProperties;
 
-    public EffectivePredicateExtractor(DomainTranslator domainTranslator, Metadata metadata, boolean useTableProperties)
+    public EffectivePredicateExtractor(PlannerContext plannerContext, boolean useTableProperties)
     {
-        this.domainTranslator = requireNonNull(domainTranslator, "domainTranslator is null");
-        this.metadata = requireNonNull(metadata, "metadata is null");
+        this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.useTableProperties = useTableProperties;
     }
 
-    public Expression extract(Session session, PlanNode node, TypeProvider types, TypeAnalyzer typeAnalyzer)
+    public Expression extract(Session session, PlanNode node)
     {
-        return node.accept(new Visitor(domainTranslator, metadata, session, types, typeAnalyzer, useTableProperties), null);
+        return node.accept(new Visitor(plannerContext, session, useTableProperties), null);
     }
 
     private static class Visitor
             extends PlanVisitor<Expression, Void>
     {
-        private final DomainTranslator domainTranslator;
+        private final PlannerContext plannerContext;
         private final Metadata metadata;
         private final Session session;
-        private final TypeProvider types;
-        private final TypeAnalyzer typeAnalyzer;
         private final boolean useTableProperties;
+        private final DomainTranslator domainTranslator;
 
-        public Visitor(DomainTranslator domainTranslator, Metadata metadata, Session session, TypeProvider types, TypeAnalyzer typeAnalyzer, boolean useTableProperties)
+        public Visitor(PlannerContext plannerContext, Session session, boolean useTableProperties)
         {
-            this.domainTranslator = requireNonNull(domainTranslator, "domainTranslator is null");
-            this.metadata = requireNonNull(metadata, "metadata is null");
+            this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
+            this.metadata = plannerContext.getMetadata();
             this.session = requireNonNull(session, "session is null");
-            this.types = requireNonNull(types, "types is null");
-            this.typeAnalyzer = requireNonNull(typeAnalyzer, "typeAnalyzer is null");
             this.useTableProperties = useTableProperties;
+            this.domainTranslator = new DomainTranslator(metadata);
         }
 
         @Override
         protected Expression visitPlan(PlanNode node, Void context)
         {
-            return TRUE_LITERAL;
+            return TRUE;
         }
 
         @Override
@@ -145,7 +151,7 @@ public class EffectivePredicateExtractor
             // Therefore, we can't say anything about the effective predicate of the
             // output of such an aggregation.
             if (node.getGroupingKeys().isEmpty()) {
-                return TRUE_LITERAL;
+                return TRUE;
             }
 
             Expression underlyingPredicate = node.getSource().accept(this, context);
@@ -158,19 +164,28 @@ public class EffectivePredicateExtractor
         {
             Expression underlyingPredicate = node.getSource().accept(this, context);
 
-            Expression predicate = node.getPredicate();
+            DomainTranslator.ExtractionResult underlying = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(underlyingPredicate));
 
-            // Remove non-deterministic conjuncts
-            predicate = filterDeterministicConjuncts(metadata, predicate);
+            if (underlying.getTupleDomain().isNone()) {
+                // Effective predicate extraction is incorrect in the presence of nulls, which manifests as a NONE domain
+                // In that case, ignore it and combine it into the filter directly
+                // See EffectivePredicateExtractor#ENTRY_TO_EQUALITY
+                // TODO: this should be removed once EffectivePredicate extraction is fixed for null handling
+                return combineConjuncts(underlyingPredicate, node.getPredicate());
+            }
 
-            return combineConjuncts(metadata, predicate, underlyingPredicate);
+            DomainTranslator.ExtractionResult current = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(node.getPredicate()));
+            return combineConjuncts(
+                    domainTranslator.toPredicate(underlying.getTupleDomain().intersect(current.getTupleDomain())),
+                    underlying.getRemainingExpression(),
+                    current.getRemainingExpression());
         }
 
         @Override
         public Expression visitExchange(ExchangeNode node, Void context)
         {
             return deriveCommonPredicates(node, source -> {
-                Map<Symbol, SymbolReference> mappings = new HashMap<>();
+                Map<Symbol, Reference> mappings = new HashMap<>();
                 for (int i = 0; i < node.getInputs().get(source).size(); i++) {
                     mappings.put(
                             node.getOutputSymbols().get(i),
@@ -205,16 +220,16 @@ public class EffectivePredicateExtractor
                     .collect(toImmutableList());
 
             List<Expression> projectionEqualities = nonIdentityAssignments.stream()
+                    .filter(assignment -> assignment.getKey().type().isComparable() || assignment.getKey().type().isOrderable())
                     .filter(assignment -> Sets.intersection(SymbolsExtractor.extractUnique(assignment.getValue()), newlyAssignedSymbols).isEmpty())
                     .map(ENTRY_TO_EQUALITY)
                     .collect(toImmutableList());
 
             return pullExpressionThroughSymbols(combineConjuncts(
-                    metadata,
-                    ImmutableList.<Expression>builder()
-                            .addAll(projectionEqualities)
-                            .addAll(validUnderlyingEqualities)
-                            .build()),
+                            ImmutableList.<Expression>builder()
+                                    .addAll(projectionEqualities)
+                                    .addAll(validUnderlyingEqualities)
+                                    .build()),
                     node.getOutputSymbols());
         }
 
@@ -286,19 +301,7 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitUnnest(UnnestNode node, Void context)
         {
-            Expression sourcePredicate = node.getSource().accept(this, context);
-
-            switch (node.getJoinType()) {
-                case INNER:
-                case LEFT:
-                    return pullExpressionThroughSymbols(
-                            combineConjuncts(metadata, node.getFilter().orElse(TRUE_LITERAL), sourcePredicate),
-                            node.getOutputSymbols());
-                case RIGHT:
-                case FULL:
-                    return TRUE_LITERAL;
-            }
-            throw new UnsupportedOperationException("Unknown UNNEST join type: " + node.getJoinType());
+            return TRUE;
         }
 
         @Override
@@ -311,57 +314,42 @@ public class EffectivePredicateExtractor
                     .map(JoinNode.EquiJoinClause::toExpression)
                     .collect(toImmutableList());
 
-            switch (node.getType()) {
-                case INNER:
-                    return pullExpressionThroughSymbols(combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .add(leftPredicate)
-                            .add(rightPredicate)
-                            .add(combineConjuncts(metadata, joinConjuncts))
-                            .add(node.getFilter().orElse(TRUE_LITERAL))
-                            .build()), node.getOutputSymbols());
-                case LEFT:
-                    return combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
-                            .build());
-                case RIGHT:
-                    return combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .add(pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols()))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(leftPredicate), node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
-                            .build());
-                case FULL:
-                    return combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(leftPredicate), node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains, node.getRight().getOutputSymbols()::contains))
-                            .build());
-            }
-            throw new UnsupportedOperationException("Unknown join type: " + node.getType());
+            return switch (node.getType()) {
+                case INNER -> pullExpressionThroughSymbols(combineConjuncts(ImmutableList.<Expression>builder()
+                        .add(leftPredicate)
+                        .add(rightPredicate)
+                        .add(combineConjuncts(joinConjuncts))
+                        .add(node.getFilter().orElse(TRUE))
+                        .build()), node.getOutputSymbols());
+                case LEFT -> combineConjuncts(ImmutableList.<Expression>builder()
+                        .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
+                        .build());
+                case RIGHT -> combineConjuncts(ImmutableList.<Expression>builder()
+                        .add(pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols()))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(leftPredicate), node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
+                        .build());
+                case FULL -> combineConjuncts(ImmutableList.<Expression>builder()
+                        .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(leftPredicate), node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(joinConjuncts, node.getOutputSymbols(), node.getLeft().getOutputSymbols()::contains, node.getRight().getOutputSymbols()::contains))
+                        .build());
+            };
         }
 
         @Override
         public Expression visitValues(ValuesNode node, Void context)
         {
             if (node.getOutputSymbols().isEmpty()) {
-                return TRUE_LITERAL;
+                return TRUE;
             }
 
             // for each row of Values, get all expressions that will be evaluated:
             // - if the row is of type Row, evaluate fields of the row
             // - otherwise evaluate the whole expression and then analyze fields of the resulting row
             checkState(node.getRows().isPresent(), "rows is empty");
-            List<Expression> processedExpressions = node.getRows().get().stream()
-                    .flatMap(row -> {
-                        if (row instanceof Row) {
-                            return ((Row) row).getItems().stream();
-                        }
-                        return Stream.of(row);
-                    })
-                    .collect(toImmutableList());
-
-            Map<NodeRef<Expression>, Type> expressionTypes = typeAnalyzer.getTypes(session, types, processedExpressions);
 
             boolean[] hasNull = new boolean[node.getOutputSymbols().size()];
             boolean[] hasNaN = new boolean[node.getOutputSymbols().size()];
@@ -372,48 +360,65 @@ public class EffectivePredicateExtractor
             }
             List<ImmutableList.Builder<Object>> valuesBuilders = builders.build();
 
-            for (Expression row : node.getRows().get()) {
-                if (row instanceof Row) {
+            for (Expression expression : node.getRows().get()) {
+                if (expression instanceof Row row) {
                     for (int i = 0; i < node.getOutputSymbols().size(); i++) {
-                        Expression value = ((Row) row).getItems().get(i);
-                        if (!DeterminismEvaluator.isDeterministic(value, metadata)) {
+                        Expression value = row.items().get(i);
+                        if (!DeterminismEvaluator.isDeterministic(value)) {
                             nonDeterministic[i] = true;
                         }
                         else {
-                            ExpressionInterpreter interpreter = new ExpressionInterpreter(value, metadata, session, expressionTypes);
-                            Object item = interpreter.optimize(NoOpSymbolResolver.INSTANCE);
-                            if (item instanceof Expression) {
-                                return TRUE_LITERAL;
+                            Expression item = newOptimizer(plannerContext).process(value, session, ImmutableMap.of()).orElse(value);
+                            if (!(item instanceof Constant constant)) {
+                                return TRUE;
                             }
-                            if (item == null) {
+                            if (constant.value() == null) {
                                 hasNull[i] = true;
                             }
                             else {
-                                Type type = types.get(node.getOutputSymbols().get(i));
-                                if (isFloatingPointNaN(type, item)) {
+                                Type type = node.getOutputSymbols().get(i).type();
+                                if (!type.isComparable() && !type.isOrderable()) {
+                                    return TRUE;
+                                }
+                                if (hasNestedNulls(type, ((Constant) item).value())) {
+                                    // Workaround solution to deal with array and row comparisons don't support null elements currently.
+                                    // TODO: remove when comparisons are fixed
+                                    return TRUE;
+                                }
+                                if (isFloatingPointNaN(type, ((Constant) item).value())) {
                                     hasNaN[i] = true;
                                 }
-                                valuesBuilders.get(i).add(item);
+                                valuesBuilders.get(i).add(((Constant) item).value());
                             }
                         }
                     }
                 }
                 else {
-                    if (!DeterminismEvaluator.isDeterministic(row, metadata)) {
-                        return TRUE_LITERAL;
+                    if (!DeterminismEvaluator.isDeterministic(expression)) {
+                        return TRUE;
                     }
-                    ExpressionInterpreter interpreter = new ExpressionInterpreter(row, metadata, session, expressionTypes);
-                    Object evaluated = interpreter.optimize(NoOpSymbolResolver.INSTANCE);
-                    if (evaluated instanceof Expression) {
-                        return TRUE_LITERAL;
+                    Expression evaluated = newOptimizer(plannerContext).process(expression, session, ImmutableMap.of()).orElse(expression);
+                    if (!(evaluated instanceof Constant constant)) {
+                        return TRUE;
                     }
+                    SqlRow sqlRow = (SqlRow) constant.value();
+                    int rawIndex = sqlRow.getRawIndex();
                     for (int i = 0; i < node.getOutputSymbols().size(); i++) {
-                        Type type = types.get(node.getOutputSymbols().get(i));
-                        Object item = readNativeValue(type, (SingleRowBlock) evaluated, i);
+                        Type type = node.getOutputSymbols().get(i).type();
+                        Block fieldBlock = sqlRow.getRawFieldBlock(i);
+                        Object item = readNativeValue(type, fieldBlock, rawIndex);
                         if (item == null) {
                             hasNull[i] = true;
                         }
                         else {
+                            if (!type.isComparable() && !type.isOrderable()) {
+                                return TRUE;
+                            }
+                            if (hasNestedNulls(type, item)) {
+                                // Workaround solution to deal with array and row comparisons don't support null elements currently.
+                                // TODO: remove when comparisons are fixed
+                                return TRUE;
+                            }
                             if (isFloatingPointNaN(type, item)) {
                                 hasNaN[i] = true;
                             }
@@ -427,7 +432,7 @@ public class EffectivePredicateExtractor
             ImmutableMap.Builder<Symbol, Domain> domains = ImmutableMap.builder();
             for (int i = 0; i < node.getOutputSymbols().size(); i++) {
                 Symbol symbol = node.getOutputSymbols().get(i);
-                Type type = types.get(symbol);
+                Type type = symbol.type();
                 if (nonDeterministic[i]) {
                     // We can't describe a predicate for this column because at least
                     // one cell is non-deterministic, so skip it.
@@ -455,16 +460,57 @@ public class EffectivePredicateExtractor
             }
 
             // simplify to avoid a large expression if there are many rows in ValuesNode
-            return domainTranslator.toPredicate(TupleDomain.withColumnDomains(domains.build()).simplify());
+            return domainTranslator.toPredicate(TupleDomain.withColumnDomains(domains.buildOrThrow()).simplify());
+        }
+
+        private boolean hasNestedNulls(Type type, Object value)
+        {
+            if (type instanceof RowType rowType) {
+                SqlRow sqlRow = (SqlRow) value;
+                int rawIndex = sqlRow.getRawIndex();
+                for (int i = 0; i < rowType.getFields().size(); i++) {
+                    Type elementType = rowType.getFields().get(i).getType();
+                    Block fieldBlock = sqlRow.getRawFieldBlock(i);
+                    if (fieldBlock.isNull(rawIndex) || elementHasNulls(elementType, fieldBlock, rawIndex)) {
+                        return true;
+                    }
+                }
+            }
+            else if (type instanceof ArrayType arrayType) {
+                Block container = (Block) value;
+                Type elementType = arrayType.getElementType();
+
+                for (int i = 0; i < container.getPositionCount(); i++) {
+                    if (container.isNull(i) || elementHasNulls(elementType, container, i)) {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private boolean elementHasNulls(Type elementType, Block container, int position)
+        {
+            if (elementType instanceof RowType rowType) {
+                SqlRow element = rowType.getObject(container, position);
+                return hasNestedNulls(elementType, element);
+            }
+            if (elementType instanceof ArrayType) {
+                Block element = (Block) elementType.getObject(container, position);
+                return hasNestedNulls(elementType, element);
+            }
+
+            return false;
         }
 
         @SafeVarargs
-        private final Iterable<Expression> pullNullableConjunctsThroughOuterJoin(List<Expression> conjuncts, Collection<Symbol> outputSymbols, Predicate<Symbol>... nullSymbolScopes)
+        private Iterable<Expression> pullNullableConjunctsThroughOuterJoin(List<Expression> conjuncts, Collection<Symbol> outputSymbols, Predicate<Symbol>... nullSymbolScopes)
         {
             // Conjuncts without any symbol dependencies cannot be applied to the effective predicate (e.g. FALSE literal)
             return conjuncts.stream()
                     .map(expression -> pullExpressionThroughSymbols(expression, outputSymbols))
-                    .map(expression -> SymbolsExtractor.extractAll(expression).isEmpty() ? TRUE_LITERAL : expression)
+                    .map(expression -> SymbolsExtractor.extractAll(expression).isEmpty() ? TRUE : expression)
                     .map(expressionOrNullSymbols(nullSymbolScopes))
                     .collect(toImmutableList());
         }
@@ -482,22 +528,19 @@ public class EffectivePredicateExtractor
             Expression leftPredicate = node.getLeft().accept(this, context);
             Expression rightPredicate = node.getRight().accept(this, context);
 
-            switch (node.getType()) {
-                case INNER:
-                    return combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
-                            .add(pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols()))
-                            .build());
-                case LEFT:
-                    return combineConjuncts(metadata, ImmutableList.<Expression>builder()
-                            .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
-                            .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
-                            .build());
-            }
-            throw new IllegalArgumentException("Unsupported spatial join type: " + node.getType());
+            return switch (node.getType()) {
+                case INNER -> combineConjuncts(ImmutableList.<Expression>builder()
+                        .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
+                        .add(pullExpressionThroughSymbols(rightPredicate, node.getOutputSymbols()))
+                        .build());
+                case LEFT -> combineConjuncts(ImmutableList.<Expression>builder()
+                        .add(pullExpressionThroughSymbols(leftPredicate, node.getOutputSymbols()))
+                        .addAll(pullNullableConjunctsThroughOuterJoin(extractConjuncts(rightPredicate), node.getOutputSymbols(), node.getRight().getOutputSymbols()::contains))
+                        .build());
+            };
         }
 
-        private Expression deriveCommonPredicates(PlanNode node, Function<Integer, Collection<Map.Entry<Symbol, SymbolReference>>> mapping)
+        private Expression deriveCommonPredicates(PlanNode node, Function<Integer, Collection<Map.Entry<Symbol, Reference>>> mapping)
         {
             // Find the predicates that can be pulled up from each source
             List<Set<Expression>> sourceOutputConjuncts = new ArrayList<>();
@@ -510,11 +553,10 @@ public class EffectivePredicateExtractor
                         .collect(toImmutableList());
 
                 sourceOutputConjuncts.add(ImmutableSet.copyOf(extractConjuncts(pullExpressionThroughSymbols(combineConjuncts(
-                        metadata,
-                        ImmutableList.<Expression>builder()
-                                .addAll(equalities)
-                                .add(underlyingPredicate)
-                                .build()),
+                                ImmutableList.<Expression>builder()
+                                        .addAll(equalities)
+                                        .add(underlyingPredicate)
+                                        .build()),
                         node.getOutputSymbols()))));
             }
 
@@ -526,17 +568,17 @@ public class EffectivePredicateExtractor
                 potentialOutputConjuncts = Sets.intersection(potentialOutputConjuncts, iterator.next());
             }
 
-            return combineConjuncts(metadata, potentialOutputConjuncts);
+            return combineConjuncts(potentialOutputConjuncts);
         }
 
         private Expression pullExpressionThroughSymbols(Expression expression, Collection<Symbol> symbols)
         {
-            EqualityInference equalityInference = EqualityInference.newInstance(metadata, expression);
+            EqualityInference equalityInference = new EqualityInference(expression);
 
             ImmutableList.Builder<Expression> effectiveConjuncts = ImmutableList.builder();
             Set<Symbol> scope = ImmutableSet.copyOf(symbols);
-            EqualityInference.nonInferrableConjuncts(metadata, expression).forEach(conjunct -> {
-                if (DeterminismEvaluator.isDeterministic(conjunct, metadata)) {
+            EqualityInference.nonInferrableConjuncts(expression).forEach(conjunct -> {
+                if (DeterminismEvaluator.isDeterministic(conjunct)) {
                     Expression rewritten = equalityInference.rewrite(conjunct, scope);
                     if (rewritten != null) {
                         effectiveConjuncts.add(rewritten);
@@ -546,7 +588,7 @@ public class EffectivePredicateExtractor
 
             effectiveConjuncts.addAll(equalityInference.generateEqualitiesPartitionedBy(scope).getScopeEqualities());
 
-            return combineConjuncts(metadata, effectiveConjuncts.build());
+            return combineConjuncts(effectiveConjuncts.build());
         }
     }
 }

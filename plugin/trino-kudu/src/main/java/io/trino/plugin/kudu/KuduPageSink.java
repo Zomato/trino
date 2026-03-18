@@ -14,11 +14,11 @@
 package io.trino.plugin.kudu;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.primitives.Shorts;
-import com.google.common.primitives.SignedBytes;
 import io.airlift.slice.Slice;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.connector.ConnectorMergeSink;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.DecimalType;
@@ -26,11 +26,14 @@ import io.trino.spi.type.SqlDate;
 import io.trino.spi.type.SqlDecimal;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import org.apache.kudu.Schema;
+import org.apache.kudu.client.Delete;
+import org.apache.kudu.client.Insert;
+import org.apache.kudu.client.KeyEncoderAccessor;
 import org.apache.kudu.client.KuduException;
-import org.apache.kudu.client.KuduSession;
+import org.apache.kudu.client.KuduOperationApplier;
 import org.apache.kudu.client.KuduTable;
 import org.apache.kudu.client.PartialRow;
-import org.apache.kudu.client.SessionConfiguration;
 import org.apache.kudu.client.Upsert;
 
 import java.nio.charset.StandardCharsets;
@@ -43,6 +46,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
@@ -54,17 +60,16 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.Timestamps.truncateEpochMicrosToMillis;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
-import static java.lang.Float.intBitsToFloat;
-import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static org.apache.kudu.util.DateUtil.epochDaysToSqlDate;
 
 public class KuduPageSink
-        implements ConnectorPageSink
+        implements ConnectorPageSink, ConnectorMergeSink
 {
     private final ConnectorSession connectorSession;
-    private final KuduSession session;
+    private final KuduClientSession session;
     private final KuduTable table;
     private final List<Type> columnTypes;
     private final List<Type> originalColumnTypes;
@@ -89,6 +94,14 @@ public class KuduPageSink
         this(connectorSession, clientSession, tableHandle.getTable(clientSession), tableHandle);
     }
 
+    public KuduPageSink(
+            ConnectorSession connectorSession,
+            KuduClientSession clientSession,
+            KuduMergeTableHandle tableHandle)
+    {
+        this(connectorSession, clientSession, tableHandle.getOutputTableHandle().getTable(clientSession), tableHandle);
+    }
+
     private KuduPageSink(
             ConnectorSession connectorSession,
             KuduClientSession clientSession,
@@ -102,36 +115,35 @@ public class KuduPageSink
         this.generateUUID = mapping.isGenerateUUID();
 
         this.table = table;
-        this.session = clientSession.newSession();
-        this.session.setFlushMode(SessionConfiguration.FlushMode.AUTO_FLUSH_BACKGROUND);
+        this.session = clientSession;
         uuid = UUID.randomUUID().toString();
     }
 
     @Override
     public CompletableFuture<?> appendPage(Page page)
     {
-        for (int position = 0; position < page.getPositionCount(); position++) {
-            Upsert upsert = table.newUpsert();
-            PartialRow row = upsert.getRow();
-            int start = 0;
-            if (generateUUID) {
-                String id = format("%s-%08x", uuid, nextSubId++);
-                row.addString(0, id);
-                start = 1;
-            }
+        try (KuduOperationApplier operationApplier = KuduOperationApplier.fromKuduClientSession(session)) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                Upsert upsert = table.newUpsert();
+                PartialRow row = upsert.getRow();
+                int start = 0;
+                if (generateUUID) {
+                    String id = format("%s-%08x", uuid, nextSubId++);
+                    row.addString(0, id);
+                    start = 1;
+                }
 
-            for (int channel = 0; channel < page.getChannelCount(); channel++) {
-                appendColumn(row, page, position, channel, channel + start);
-            }
+                for (int channel = 0; channel < page.getChannelCount(); channel++) {
+                    appendColumn(row, page, position, channel, channel + start);
+                }
 
-            try {
-                session.apply(upsert);
+                operationApplier.applyOperationAsync(upsert);
             }
-            catch (KuduException e) {
-                throw new RuntimeException(e);
-            }
+            return NOT_BLOCKED;
         }
-        return NOT_BLOCKED;
+        catch (KuduException | RuntimeException e) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
+        }
     }
 
     private void appendColumn(PartialRow row, Page page, int position, int channel, int destChannel)
@@ -141,31 +153,34 @@ public class KuduPageSink
         if (block.isNull(position)) {
             row.setNull(destChannel);
         }
+        else if (DATE.equals(type)) {
+            row.addDate(destChannel, epochDaysToSqlDate(INTEGER.getInt(block, position)));
+        }
         else if (TIMESTAMP_MILLIS.equals(type)) {
-            row.addLong(destChannel, truncateEpochMicrosToMillis(type.getLong(block, position)));
+            row.addLong(destChannel, truncateEpochMicrosToMillis(TIMESTAMP_MILLIS.getLong(block, position)));
         }
         else if (REAL.equals(type)) {
-            row.addFloat(destChannel, intBitsToFloat(toIntExact(type.getLong(block, position))));
+            row.addFloat(destChannel, REAL.getFloat(block, position));
         }
         else if (BIGINT.equals(type)) {
-            row.addLong(destChannel, type.getLong(block, position));
+            row.addLong(destChannel, BIGINT.getLong(block, position));
         }
         else if (INTEGER.equals(type)) {
-            row.addInt(destChannel, toIntExact(type.getLong(block, position)));
+            row.addInt(destChannel, INTEGER.getInt(block, position));
         }
         else if (SMALLINT.equals(type)) {
-            row.addShort(destChannel, Shorts.checkedCast(type.getLong(block, position)));
+            row.addShort(destChannel, SMALLINT.getShort(block, position));
         }
         else if (TINYINT.equals(type)) {
-            row.addByte(destChannel, SignedBytes.checkedCast(type.getLong(block, position)));
+            row.addByte(destChannel, TINYINT.getByte(block, position));
         }
         else if (BOOLEAN.equals(type)) {
-            row.addBoolean(destChannel, type.getBoolean(block, position));
+            row.addBoolean(destChannel, BOOLEAN.getBoolean(block, position));
         }
         else if (DOUBLE.equals(type)) {
-            row.addDouble(destChannel, type.getDouble(block, position));
+            row.addDouble(destChannel, DOUBLE.getDouble(block, position));
         }
-        else if (type instanceof VarcharType) {
+        else if (type instanceof VarcharType varcharType) {
             Type originalType = originalColumnTypes.get(destChannel);
             if (DATE.equals(originalType)) {
                 SqlDate date = (SqlDate) originalType.getObjectValue(connectorSession, block, position);
@@ -174,14 +189,14 @@ public class KuduPageSink
                 row.addStringUtf8(destChannel, bytes);
             }
             else {
-                row.addString(destChannel, type.getSlice(block, position).toStringUtf8());
+                row.addString(destChannel, varcharType.getSlice(block, position).toStringUtf8());
             }
         }
         else if (VARBINARY.equals(type)) {
-            row.addBinary(destChannel, type.getSlice(block, position).toByteBuffer());
+            row.addBinary(destChannel, VARBINARY.getSlice(block, position).toByteBuffer());
         }
-        else if (type instanceof DecimalType) {
-            SqlDecimal sqlDecimal = (SqlDecimal) type.getObjectValue(connectorSession, block, position);
+        else if (type instanceof DecimalType decimalType) {
+            SqlDecimal sqlDecimal = (SqlDecimal) decimalType.getObjectValue(connectorSession, block, position);
             row.addDecimal(destChannel, sqlDecimal.toBigDecimal());
         }
         else {
@@ -190,25 +205,74 @@ public class KuduPageSink
     }
 
     @Override
+    public void storeMergedRows(Page page)
+    {
+        // The last channel in the page is the rowId block, the next-to-last is the operation block
+        int columnCount = originalColumnTypes.size();
+        checkArgument(page.getChannelCount() == 2 + columnCount, "The page size should be 2 + columnCount (%s), but is %s", columnCount, page.getChannelCount());
+        Block operationBlock = page.getBlock(columnCount);
+        Block rowIds = page.getBlock(columnCount + 1);
+
+        Schema schema = table.getSchema();
+        try (KuduOperationApplier operationApplier = KuduOperationApplier.fromKuduClientSession(session)) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                byte operation = TINYINT.getByte(operationBlock, position);
+
+                checkState(operation == UPDATE_OPERATION_NUMBER ||
+                                operation == INSERT_OPERATION_NUMBER ||
+                                operation == DELETE_OPERATION_NUMBER,
+                        "Invalid operation value, supported are " +
+                                        "%s INSERT_OPERATION_NUMBER, " +
+                                        "%s DELETE_OPERATION_NUMBER and " +
+                                        "%s UPDATE_OPERATION_NUMBER",
+                                INSERT_OPERATION_NUMBER, DELETE_OPERATION_NUMBER, UPDATE_OPERATION_NUMBER);
+
+                if (operation == DELETE_OPERATION_NUMBER || operation == UPDATE_OPERATION_NUMBER) {
+                    Delete delete = table.newDelete();
+                    Slice deleteRowId = VARBINARY.getSlice(rowIds, position);
+                    RowHelper.copyPrimaryKey(schema, KeyEncoderAccessor.decodePrimaryKey(schema, deleteRowId.getBytes()), delete.getRow());
+                    try {
+                        operationApplier.applyOperationAsync(delete);
+                    }
+                    catch (KuduException | RuntimeException e) {
+                        throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
+                    }
+                }
+
+                if (operation == INSERT_OPERATION_NUMBER || operation == UPDATE_OPERATION_NUMBER) {
+                    Insert insert = table.newInsert();
+                    PartialRow insertRow = insert.getRow();
+                    int insertStart = 0;
+                    if (generateUUID) {
+                        String id = format("%s-%08x", uuid, nextSubId++);
+                        insertRow.addString(0, id);
+                        insertStart = 1;
+                    }
+                    for (int channel = 0; channel < columnCount; channel++) {
+                        appendColumn(insertRow, page, position, channel, channel + insertStart);
+                    }
+                    try {
+                        operationApplier.applyOperationAsync(insert);
+                    }
+                    catch (KuduException | RuntimeException e) {
+                        throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
+                    }
+                }
+            }
+        }
+        catch (KuduException | RuntimeException e) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
+        }
+    }
+
+    @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
-        closeSession();
         return completedFuture(ImmutableList.of());
     }
 
     @Override
     public void abort()
     {
-        closeSession();
-    }
-
-    private void closeSession()
-    {
-        try {
-            session.close();
-        }
-        catch (KuduException e) {
-            throw new RuntimeException(e);
-        }
     }
 }

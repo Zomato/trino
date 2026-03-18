@@ -48,12 +48,16 @@ public class IntegerDecoder
         }
 
         long decoded;
-        if (value instanceof Number) {
-            decoded = ((Number) value).longValue();
+        if (value instanceof Number number) {
+            decoded = number.longValue();
         }
-        else if (value instanceof String) {
+        else if (value instanceof String stringValue) {
+            if (stringValue.isEmpty()) {
+                output.appendNull();
+                return;
+            }
             try {
-                decoded = Long.parseLong((String) value);
+                decoded = Long.parseLong(stringValue);
             }
             catch (NumberFormatException e) {
                 throw new TrinoException(TYPE_MISMATCH, format("Cannot parse value for field '%s' as INTEGER: %s", path, value));

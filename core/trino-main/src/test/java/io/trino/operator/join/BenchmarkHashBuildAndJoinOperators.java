@@ -18,16 +18,13 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.RowPagesBuilder;
-import io.trino.execution.Lifespan;
+import io.trino.Session;
 import io.trino.operator.DriverContext;
-import io.trino.operator.InterpretedHashGenerator;
 import io.trino.operator.Operator;
-import io.trino.operator.OperatorFactories;
 import io.trino.operator.OperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.TaskContext;
-import io.trino.operator.TrinoOperatorFactories;
 import io.trino.operator.exchange.LocalPartitionGenerator;
 import io.trino.operator.join.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.spi.Page;
@@ -37,7 +34,7 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SingleStreamSpillerFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
-import io.trino.type.BlockTypeOperators;
+import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -50,7 +47,6 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.RunnerException;
-import org.testng.annotations.Test;
 
 import java.util.Arrays;
 import java.util.Iterator;
@@ -70,6 +66,10 @@ import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.jmh.Benchmarks.benchmark;
+import static io.trino.operator.HashArraySizeSupplier.incrementalLoadFactorHashArraySizeSupplier;
+import static io.trino.operator.InterpretedHashGenerator.createChannelsHashGenerator;
+import static io.trino.operator.JoinOperatorType.innerJoin;
+import static io.trino.operator.OperatorFactories.spillingJoin;
 import static io.trino.operator.join.JoinBridgeManager.lookupAllAtOnce;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -94,13 +94,12 @@ public class BenchmarkHashBuildAndJoinOperators
     private static final int HASH_BUILD_OPERATOR_ID = 1;
     private static final int HASH_JOIN_OPERATOR_ID = 2;
     private static final PlanNodeId TEST_PLAN_NODE_ID = new PlanNodeId("test");
-    private static final BlockTypeOperators TYPE_OPERATOR_FACTORY = new BlockTypeOperators(new TypeOperators());
+    private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
 
     @State(Scope.Benchmark)
     public static class BuildContext
     {
         protected static final int ROWS_PER_PAGE = 1024;
-        protected static final int BUILD_ROWS_NUMBER = 8_000_000;
 
         @Param({"varchar", "bigint", "all"})
         protected String hashColumns = "bigint";
@@ -110,6 +109,9 @@ public class BenchmarkHashBuildAndJoinOperators
 
         @Param({"1", "5"})
         protected int buildRowsRepetition = 1;
+
+        @Param({"10", "100", "10000", "100000", "1000000", "8000000"})
+        protected int buildRowsNumber = 8_000_000;
 
         protected ExecutorService executor;
         protected ScheduledExecutorService scheduledExecutor;
@@ -140,9 +142,14 @@ public class BenchmarkHashBuildAndJoinOperators
             initializeBuildPages();
         }
 
+        public Session getSession()
+        {
+            return TEST_SESSION;
+        }
+
         public TaskContext createTaskContext()
         {
-            return TestingTaskContext.createTaskContext(executor, scheduledExecutor, TEST_SESSION, DataSize.of(2, GIGABYTE));
+            return TestingTaskContext.createTaskContext(executor, scheduledExecutor, getSession(), DataSize.of(2, GIGABYTE));
         }
 
         public OptionalInt getHashChannel()
@@ -169,10 +176,10 @@ public class BenchmarkHashBuildAndJoinOperators
         {
             RowPagesBuilder buildPagesBuilder = rowPagesBuilder(buildHashEnabled, hashChannels, ImmutableList.of(VARCHAR, BIGINT, BIGINT));
 
-            int maxValue = BUILD_ROWS_NUMBER / buildRowsRepetition + 40;
+            int maxValue = buildRowsNumber / buildRowsRepetition + 40;
             int rows = 0;
-            while (rows < BUILD_ROWS_NUMBER) {
-                int newRows = Math.min(BUILD_ROWS_NUMBER - rows, ROWS_PER_PAGE);
+            while (rows < buildRowsNumber) {
+                int newRows = Math.min(buildRowsNumber - rows, ROWS_PER_PAGE);
                 buildPagesBuilder.addSequencePage(newRows, (rows + 20) % maxValue, (rows + 30) % maxValue, (rows + 40) % maxValue);
                 buildPagesBuilder.pageBreak();
                 rows += newRows;
@@ -209,11 +216,6 @@ public class BenchmarkHashBuildAndJoinOperators
         @Setup
         public void setup()
         {
-            setup(new TrinoOperatorFactories());
-        }
-
-        public void setup(OperatorFactories operatorFactories)
-        {
             super.setup();
 
             switch (outputColumns) {
@@ -231,20 +233,18 @@ public class BenchmarkHashBuildAndJoinOperators
             }
 
             JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = getLookupSourceFactoryManager(this, outputChannels, partitionCount);
-            joinOperatorFactory = operatorFactories.innerJoin(
+            joinOperatorFactory = spillingJoin(
+                    innerJoin(false, false),
                     HASH_JOIN_OPERATOR_ID,
                     TEST_PLAN_NODE_ID,
                     lookupSourceFactory,
-                    false,
-                    false,
-                    false,
                     types,
                     hashChannels,
                     hashChannel,
                     Optional.of(outputChannels),
                     OptionalInt.empty(),
                     unsupportedPartitioningSpillerFactory(),
-                    TYPE_OPERATOR_FACTORY);
+                    TYPE_OPERATORS);
             buildHash(this, lookupSourceFactory, outputChannels, partitionCount);
             initializeProbePages();
         }
@@ -269,9 +269,9 @@ public class BenchmarkHashBuildAndJoinOperators
             while (remainingRows > 0) {
                 double roll = random.nextDouble();
 
-                int columnA = 20 + remainingRows;
-                int columnB = 30 + remainingRows;
-                int columnC = 40 + remainingRows;
+                int columnA = 20 + (remainingRows % buildRowsNumber);
+                int columnB = 30 + (remainingRows % buildRowsNumber);
+                int columnC = 40 + (remainingRows % buildRowsNumber);
 
                 int rowsCount = 1;
                 if (matchRate < 1) {
@@ -328,7 +328,7 @@ public class BenchmarkHashBuildAndJoinOperators
                         .collect(toImmutableList()),
                 partitionCount,
                 false,
-                TYPE_OPERATOR_FACTORY));
+                TYPE_OPERATORS));
     }
 
     private static void buildHash(BuildContext buildContext, JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactoryManager, List<Integer> outputChannels, int partitionCount)
@@ -346,10 +346,11 @@ public class BenchmarkHashBuildAndJoinOperators
                 10_000,
                 new PagesIndex.TestingFactory(false),
                 false,
-                SingleStreamSpillerFactory.unsupportedSingleStreamSpillerFactory());
+                SingleStreamSpillerFactory.unsupportedSingleStreamSpillerFactory(),
+                incrementalLoadFactorHashArraySizeSupplier(buildContext.getSession()));
 
         Operator[] operators = IntStream.range(0, partitionCount)
-                .mapToObj(i -> buildContext.createTaskContext()
+                .mapToObj(_ -> buildContext.createTaskContext()
                         .addPipelineContext(0, true, true, partitionCount > 1)
                         .addDriverContext())
                 .map(hashBuilderOperatorFactory::createOperator)
@@ -362,12 +363,12 @@ public class BenchmarkHashBuildAndJoinOperators
         }
         else {
             PartitionFunction partitionGenerator = new LocalPartitionGenerator(
-                    new InterpretedHashGenerator(
+                    createChannelsHashGenerator(
                             buildContext.getHashChannels().stream()
                                     .map(channel -> buildContext.getTypes().get(channel))
                                     .collect(toImmutableList()),
-                            buildContext.getHashChannels(),
-                            TYPE_OPERATOR_FACTORY),
+                            Ints.toArray(buildContext.getHashChannels()),
+                            TYPE_OPERATORS),
                     partitionCount);
 
             for (Page page : buildContext.getBuildPages()) {
@@ -379,7 +380,7 @@ public class BenchmarkHashBuildAndJoinOperators
             }
         }
 
-        LookupSourceFactory lookupSourceFactory = lookupSourceFactoryManager.getJoinBridge(Lifespan.taskWide());
+        LookupSourceFactory lookupSourceFactory = lookupSourceFactoryManager.getJoinBridge();
         ListenableFuture<LookupSourceProvider> lookupSourceProvider = lookupSourceFactory.createLookupSourceProvider();
         for (Operator operator : operators) {
             operator.finish();

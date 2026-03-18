@@ -13,7 +13,10 @@
  */
 package io.trino.spi.connector;
 
+import io.trino.spi.Experimental;
 import io.trino.spi.eventlistener.EventListener;
+import io.trino.spi.function.FunctionProvider;
+import io.trino.spi.function.table.ConnectorTableFunction;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.session.PropertyMetadata;
 import io.trino.spi.transaction.IsolationLevel;
@@ -28,21 +31,33 @@ import static java.util.Collections.emptySet;
 public interface Connector
 {
     /**
-     * Get handle resolver for this connector instance. If {@code Optional.empty()} is returned,
-     * {@link ConnectorFactory#getHandleResolver()} is used instead.
+     * Start a new transaction and return a handle for it. The engine will call
+     * {@link #getMetadata} to fetch the metadata instance for the transaction.
+     * The engine will later call exactly one of {@link #commit} or {@link #rollback}
+     * to end the transaction, even in auto-commit mode.
+     * <p>
+     * If {@code true} is returned from {@link #isSingleStatementWritesOnly}, then
+     * the engine will enforce that auto-commit mode is used for writes, allowing
+     * connectors to execute writes immediately, rather than needing to wait
+     * until the transaction is committed.
+     *
+     * @param isolationLevel minimum isolation level for the transaction
+     * @param readOnly if the transaction is guaranteed to only read data (not write)
+     * @param autoCommit if the transaction uses auto-commit mode
      */
-    default Optional<ConnectorHandleResolver> getHandleResolver()
+    default ConnectorTransactionHandle beginTransaction(IsolationLevel isolationLevel, boolean readOnly, boolean autoCommit)
     {
-        return Optional.empty();
+        throw new UnsupportedOperationException();
     }
-
-    ConnectorTransactionHandle beginTransaction(IsolationLevel isolationLevel, boolean readOnly);
 
     /**
      * Guaranteed to be called at most once per transaction. The returned metadata will only be accessed
      * in a single threaded context.
      */
-    ConnectorMetadata getMetadata(ConnectorTransactionHandle transactionHandle);
+    default ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transactionHandle)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * @throws UnsupportedOperationException if this connector does not support tables with splits
@@ -58,6 +73,16 @@ public interface Connector
     default ConnectorPageSourceProvider getPageSourceProvider()
     {
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Provide a pageSourceProviderFactory to create stateful instances of PageSourceProvider per query.
+     * If not implemented a singleton instance returned by getPageSourceProvider will be used for all queries.
+     */
+    default ConnectorPageSourceProviderFactory getPageSourceProviderFactory()
+    {
+        ConnectorPageSourceProvider pageSourceProvider = getPageSourceProvider();
+        return () -> pageSourceProvider;
     }
 
     /**
@@ -103,7 +128,41 @@ public interface Connector
     /**
      * @return the set of procedures provided by this connector
      */
+    @Experimental(eta = "2022-10-31")
+    default Optional<FunctionProvider> getFunctionProvider()
+    {
+        return Optional.empty();
+    }
+
+    /**
+     * @return the set of procedures provided by this connector
+     */
     default Set<Procedure> getProcedures()
+    {
+        return emptySet();
+    }
+
+    default Set<TableProcedureMetadata> getTableProcedures()
+    {
+        return emptySet();
+    }
+
+    /**
+     * Retrieves the initial memory requirement for the connector.
+     * <p>
+     * The memory allocation is per catalog and is freed when the catalog is shut down.
+     *
+     * @return the initial memory requirement in bytes.
+     */
+    default long getInitialMemoryRequirement()
+    {
+        return 0;
+    }
+
+    /**
+     * @return the set of table functions provided by this connector
+     */
+    default Set<ConnectorTableFunction> getTableFunctions()
     {
         return emptySet();
     }
@@ -136,6 +195,14 @@ public interface Connector
      * @return the table properties for this connector
      */
     default List<PropertyMetadata<?>> getTableProperties()
+    {
+        return emptyList();
+    }
+
+    /**
+     * @return the view properties for this connector
+     */
+    default List<PropertyMetadata<?>> getViewProperties()
     {
         return emptyList();
     }
@@ -174,19 +241,21 @@ public interface Connector
 
     /**
      * Commit the transaction. Will be called at most once and will not be called if
-     * {@link #rollback(ConnectorTransactionHandle)} is called.
+     * {@link #rollback} is called.
      */
     default void commit(ConnectorTransactionHandle transactionHandle) {}
 
     /**
      * Rollback the transaction. Will be called at most once and will not be called if
-     * {@link #commit(ConnectorTransactionHandle)} is called.
+     * {@link #commit} is called.
+     * <p>
      * Note: calls to this method may race with calls to the ConnectorMetadata.
      */
     default void rollback(ConnectorTransactionHandle transactionHandle) {}
 
     /**
      * True if the connector only supports write statements in independent transactions.
+     * The engine will enforce this for the connector by requiring auto-commit mode for writes.
      */
     default boolean isSingleStatementWritesOnly()
     {

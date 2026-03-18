@@ -15,13 +15,15 @@ package io.trino.plugin.jdbc;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.configuration.ConfigHidden;
+import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
+import jakarta.validation.constraints.Min;
 
-import javax.validation.constraints.Min;
-
+@DefunctConfig("allow-drop-table")
 public class JdbcMetadataConfig
 {
-    private boolean allowDropTable;
+    private boolean complexExpressionPushdownEnabled = true;
     /*
      * Join pushdown is disabled by default as this is the safer option.
      * Pushing down a join which substantially increases the row count vs
@@ -29,9 +31,12 @@ public class JdbcMetadataConfig
      * in terms of performance and money due to an increased network traffic.
      */
     private boolean joinPushdownEnabled;
+    private boolean complexJoinPushdownEnabled = true;
     private boolean aggregationPushdownEnabled = true;
 
     private boolean topNPushdownEnabled = true;
+
+    private boolean bulkListColumns; // default overridden in connectors that support other modes
 
     // Pushed domains are transformed into SQL IN lists
     // (or sequence of range predicates) in JDBC connectors.
@@ -40,16 +45,15 @@ public class JdbcMetadataConfig
     // between performance and pushdown capabilities
     private int domainCompactionThreshold = 32;
 
-    public boolean isAllowDropTable()
+    public boolean isComplexExpressionPushdownEnabled()
     {
-        return allowDropTable;
+        return complexExpressionPushdownEnabled;
     }
 
-    @Config("allow-drop-table")
-    @ConfigDescription("Allow connector to drop tables")
-    public JdbcMetadataConfig setAllowDropTable(boolean allowDropTable)
+    @Config("complex-expression-pushdown.enabled")
+    public JdbcMetadataConfig setComplexExpressionPushdownEnabled(boolean complexExpressionPushdownEnabled)
     {
-        this.allowDropTable = allowDropTable;
+        this.complexExpressionPushdownEnabled = complexExpressionPushdownEnabled;
         return this;
     }
 
@@ -64,6 +68,19 @@ public class JdbcMetadataConfig
     public JdbcMetadataConfig setJoinPushdownEnabled(boolean joinPushdownEnabled)
     {
         this.joinPushdownEnabled = joinPushdownEnabled;
+        return this;
+    }
+
+    public boolean isComplexJoinPushdownEnabled()
+    {
+        return complexJoinPushdownEnabled;
+    }
+
+    @Config("join-pushdown.with-expressions")
+    @ConfigDescription("Enable join pushdown with complex expressions")
+    public JdbcMetadataConfig setComplexJoinPushdownEnabled(boolean complexJoinPushdownEnabled)
+    {
+        this.complexJoinPushdownEnabled = complexJoinPushdownEnabled;
         return this;
     }
 
@@ -92,6 +109,19 @@ public class JdbcMetadataConfig
     public Boolean isTopNPushdownEnabled()
     {
         return this.topNPushdownEnabled;
+    }
+
+    public boolean isBulkListColumns()
+    {
+        return bulkListColumns;
+    }
+
+    @Config("jdbc.bulk-list-columns.enabled")
+    @ConfigHidden // just a kill switch
+    public JdbcMetadataConfig setBulkListColumns(boolean bulkListColumns)
+    {
+        this.bulkListColumns = bulkListColumns;
+        return this;
     }
 
     @Min(1)

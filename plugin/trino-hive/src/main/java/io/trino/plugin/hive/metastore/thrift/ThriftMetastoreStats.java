@@ -51,21 +51,24 @@ public class ThriftMetastoreStats
     private final ThriftMetastoreApiStats grantRole = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats revokeRole = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats listRoleGrants = new ThriftMetastoreApiStats();
-    private final ThriftMetastoreApiStats listGrantedPrincipals = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats createRole = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats dropRole = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats openTransaction = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats commitTransaction = new ThriftMetastoreApiStats();
-    private final ThriftMetastoreApiStats rollbackTransaction = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats abortTransaction = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats acquireLock = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats checkLock = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats unlock = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats validWriteIds = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats allocateWriteId = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats updateTableWriteId = new ThriftMetastoreApiStats();
-    private final ThriftMetastoreApiStats alterPartitions = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats addDynamicPartitions = new ThriftMetastoreApiStats();
     private final ThriftMetastoreApiStats alterTransactionalTable = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats getFunction = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats getFunctions = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats createFunction = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats alterFunction = new ThriftMetastoreApiStats();
+    private final ThriftMetastoreApiStats dropFunction = new ThriftMetastoreApiStats();
 
     @Managed
     @Nested
@@ -293,13 +296,6 @@ public class ThriftMetastoreStats
 
     @Managed
     @Nested
-    public ThriftMetastoreApiStats getListGrantedPrincipals()
-    {
-        return listGrantedPrincipals;
-    }
-
-    @Managed
-    @Nested
     public ThriftMetastoreApiStats getListRoleGrants()
     {
         return listRoleGrants;
@@ -335,9 +331,9 @@ public class ThriftMetastoreStats
 
     @Managed
     @Nested
-    public ThriftMetastoreApiStats getRollbackTransaction()
+    public ThriftMetastoreApiStats getAbortTransaction()
     {
-        return rollbackTransaction;
+        return abortTransaction;
     }
 
     @Managed
@@ -384,13 +380,6 @@ public class ThriftMetastoreStats
 
     @Managed
     @Nested
-    public ThriftMetastoreApiStats getAlterPartitions()
-    {
-        return alterPartitions;
-    }
-
-    @Managed
-    @Nested
     public ThriftMetastoreApiStats getAddDynamicPartitions()
     {
         return addDynamicPartitions;
@@ -401,5 +390,40 @@ public class ThriftMetastoreStats
     public ThriftMetastoreApiStats getAlterTransactionalTable()
     {
         return alterTransactionalTable;
+    }
+
+    @Managed
+    @Nested
+    public ThriftMetastoreApiStats getGetFunction()
+    {
+        return getFunction;
+    }
+
+    @Managed
+    @Nested
+    public ThriftMetastoreApiStats getGetFunctions()
+    {
+        return getFunctions;
+    }
+
+    @Managed
+    @Nested
+    public ThriftMetastoreApiStats getCreateFunction()
+    {
+        return createFunction;
+    }
+
+    @Managed
+    @Nested
+    public ThriftMetastoreApiStats getAlterFunction()
+    {
+        return alterFunction;
+    }
+
+    @Managed
+    @Nested
+    public ThriftMetastoreApiStats getDropFunction()
+    {
+        return dropFunction;
     }
 }
