@@ -14,7 +14,6 @@
 package io.trino.tests.product.hive.util;
 
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -41,7 +40,7 @@ public final class TableLocationUtils
         for (int i = 0; i < partitionColumns; i++) {
             regex.insert(0, "/[^/]*");
         }
-        String tableLocation = getOnlyElement(onTrino().executeQuery(format("SELECT DISTINCT regexp_replace(\"$path\", '%s', '') FROM %s", regex.toString(), tableName)).column(1));
+        String tableLocation = getOnlyElement(onTrino().executeQuery(format("SELECT DISTINCT regexp_replace(\"$path\", '%s', '') FROM %s", regex, tableName)).column(1));
 
         // trim the /delta_... suffix for ACID tables
         Matcher acidLocationMatcher = ACID_LOCATION_PATTERN.matcher(tableLocation);
@@ -52,16 +51,13 @@ public final class TableLocationUtils
     }
 
     public static String getTablePath(String tableName)
-            throws URISyntaxException
     {
         return getTablePath(tableName, 0);
     }
 
     public static String getTablePath(String tableName, int partitionColumns)
-            throws URISyntaxException
     {
         String location = getTableLocation(tableName, partitionColumns);
-        URI uri = new URI(location);
-        return uri.getPath();
+        return URI.create(location).getPath();
     }
 }
