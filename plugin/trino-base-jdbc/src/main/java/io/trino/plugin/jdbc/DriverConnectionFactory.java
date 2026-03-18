@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.jdbc;
 
+import io.opentelemetry.api.OpenTelemetry;
 import io.trino.plugin.jdbc.credential.CredentialPropertiesProvider;
 import io.trino.plugin.jdbc.credential.CredentialProvider;
 import io.trino.plugin.jdbc.credential.DefaultCredentialPropertiesProvider;
@@ -33,28 +34,22 @@ public class DriverConnectionFactory
     private final Driver driver;
     private final String connectionUrl;
     private final Properties connectionProperties;
-    private final CredentialPropertiesProvider credentialPropertiesProvider;
+    private final CredentialPropertiesProvider<String, String> credentialPropertiesProvider;
+    private final TracingDataSource dataSource;
 
-    public DriverConnectionFactory(Driver driver, BaseJdbcConfig config, CredentialProvider credentialProvider)
-    {
-        this(driver,
-                config.getConnectionUrl(),
-                new Properties(),
-                credentialProvider);
-    }
-
-    public DriverConnectionFactory(Driver driver, String connectionUrl, Properties connectionProperties, CredentialProvider credentialProvider)
-    {
-        this(driver, connectionUrl, connectionProperties, new DefaultCredentialPropertiesProvider(credentialProvider));
-    }
-
-    public DriverConnectionFactory(Driver driver, String connectionUrl, Properties connectionProperties, CredentialPropertiesProvider credentialPropertiesProvider)
+    public DriverConnectionFactory(
+            Driver driver,
+            String connectionUrl,
+            Properties connectionProperties,
+            CredentialPropertiesProvider<String, String> credentialPropertiesProvider,
+            OpenTelemetry openTelemetry)
     {
         this.driver = requireNonNull(driver, "driver is null");
         this.connectionUrl = requireNonNull(connectionUrl, "connectionUrl is null");
         this.connectionProperties = new Properties();
         this.connectionProperties.putAll(requireNonNull(connectionProperties, "connectionProperties is null"));
         this.credentialPropertiesProvider = requireNonNull(credentialPropertiesProvider, "credentialPropertiesProvider is null");
+        this.dataSource = new TracingDataSource(requireNonNull(openTelemetry, "openTelemetry is null"), driver, connectionUrl);
     }
 
     @Override
@@ -62,7 +57,7 @@ public class DriverConnectionFactory
             throws SQLException
     {
         Properties properties = getCredentialProperties(session.getIdentity());
-        Connection connection = driver.connect(connectionUrl, properties);
+        Connection connection = dataSource.getConnection(properties);
         checkState(connection != null, "Driver returned null connection, make sure the connection URL '%s' is valid for the driver %s", connectionUrl, driver);
         return connection;
     }
@@ -73,5 +68,49 @@ public class DriverConnectionFactory
         properties.putAll(connectionProperties);
         properties.putAll(credentialPropertiesProvider.getCredentialProperties(identity));
         return properties;
+    }
+
+    public static Builder builder(Driver driver, String connectionUrl, CredentialProvider credentialProvider)
+    {
+        return new Builder(driver, connectionUrl, credentialProvider);
+    }
+
+    public static class Builder
+    {
+        private final Driver driver;
+        private final String connectionUrl;
+        private Properties connectionProperties = new Properties();
+        private CredentialPropertiesProvider<String, String> credentialPropertiesProvider;
+        private OpenTelemetry openTelemetry = OpenTelemetry.noop();
+
+        private Builder(Driver driver, String connectionUrl, CredentialProvider credentialProvider)
+        {
+            this.driver = requireNonNull(driver, "driver is null");
+            this.connectionUrl = requireNonNull(connectionUrl, "connectionUrl is null");
+            this.credentialPropertiesProvider = new DefaultCredentialPropertiesProvider(requireNonNull(credentialProvider, "credentialProvider is null"));
+        }
+
+        public Builder setConnectionProperties(Properties connectionProperties)
+        {
+            this.connectionProperties = connectionProperties;
+            return this;
+        }
+
+        public Builder setCredentialPropertiesProvider(CredentialPropertiesProvider<String, String> credentialPropertiesProvider)
+        {
+            this.credentialPropertiesProvider = credentialPropertiesProvider;
+            return this;
+        }
+
+        public Builder setOpenTelemetry(OpenTelemetry openTelemetry)
+        {
+            this.openTelemetry = openTelemetry;
+            return this;
+        }
+
+        public DriverConnectionFactory build()
+        {
+            return new DriverConnectionFactory(driver, connectionUrl, connectionProperties, credentialPropertiesProvider, openTelemetry);
+        }
     }
 }

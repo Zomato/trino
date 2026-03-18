@@ -14,12 +14,13 @@
 package io.trino.plugin.accumulo;
 
 import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
 import io.trino.plugin.accumulo.model.AccumuloColumnConstraint;
 import io.trino.plugin.accumulo.model.AccumuloColumnHandle;
 import io.trino.plugin.accumulo.model.AccumuloSplit;
 import io.trino.plugin.accumulo.model.AccumuloTableHandle;
+import io.trino.plugin.accumulo.model.SerializedRange;
 import io.trino.plugin.accumulo.model.TabletSplitMetadata;
-import io.trino.plugin.accumulo.model.WrappedRange;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplit;
@@ -27,15 +28,14 @@ import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedSplitSource;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.predicate.TupleDomain.ColumnDomain;
-
-import javax.inject.Inject;
 
 import java.util.List;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -44,12 +44,12 @@ import static java.util.Objects.requireNonNull;
 public class AccumuloSplitManager
         implements ConnectorSplitManager
 {
-    private final AccumuloClient client;
+    private final AccumuloMetadataManager metadataManager;
 
     @Inject
-    public AccumuloSplitManager(AccumuloClient client)
+    public AccumuloSplitManager(AccumuloMetadataManager metadataManager)
     {
-        this.client = requireNonNull(client, "client is null");
+        this.metadataManager = requireNonNull(metadataManager, "metadataManager is null");
     }
 
     @Override
@@ -57,8 +57,8 @@ public class AccumuloSplitManager
             ConnectorTransactionHandle transactionHandle,
             ConnectorSession session,
             ConnectorTableHandle tableHandle,
-            SplitSchedulingStrategy splitSchedulingStrategy,
-            DynamicFilter dynamicFilter)
+            DynamicFilter dynamicFilter,
+            Constraint constraint)
     {
         AccumuloTableHandle handle = (AccumuloTableHandle) tableHandle;
 
@@ -73,14 +73,14 @@ public class AccumuloSplitManager
         Optional<Domain> rDom = getRangeDomain(rowIdName, handle.getConstraint());
 
         // Call out to our client to retrieve all tablet split metadata using the row ID domain and the secondary index
-        List<TabletSplitMetadata> tabletSplits = client.getTabletSplits(session, schemaName, tableName, rDom, constraints, handle.getSerializerInstance());
+        List<TabletSplitMetadata> tabletSplits = metadataManager.getTabletSplits(session, schemaName, tableName, rDom, constraints, handle.getSerializerInstance());
 
         // Pack the tablet split metadata into a connector split
         ImmutableList.Builder<ConnectorSplit> cSplits = ImmutableList.builder();
         for (TabletSplitMetadata splitMetadata : tabletSplits) {
             AccumuloSplit split = new AccumuloSplit(
-                    splitMetadata.getRanges().stream().map(WrappedRange::new).collect(Collectors.toList()),
-                    splitMetadata.getHostPort());
+                    splitMetadata.ranges().stream().map(SerializedRange::serialize).collect(Collectors.toList()),
+                    splitMetadata.hostPort());
             cSplits.add(split);
         }
 
@@ -89,11 +89,11 @@ public class AccumuloSplitManager
 
     private static Optional<Domain> getRangeDomain(String rowIdName, TupleDomain<ColumnHandle> constraint)
     {
-        if (constraint.getColumnDomains().isPresent()) {
-            for (ColumnDomain<ColumnHandle> cd : constraint.getColumnDomains().get()) {
-                AccumuloColumnHandle col = (AccumuloColumnHandle) cd.getColumn();
-                if (col.getName().equals(rowIdName)) {
-                    return Optional.of(cd.getDomain());
+        if (constraint.getDomains().isPresent()) {
+            for (Entry<ColumnHandle, Domain> columnDomain : constraint.getDomains().get().entrySet()) {
+                AccumuloColumnHandle col = (AccumuloColumnHandle) columnDomain.getKey();
+                if (col.name().equals(rowIdName)) {
+                    return Optional.of(columnDomain.getValue());
                 }
             }
         }
@@ -111,19 +111,19 @@ public class AccumuloSplitManager
     private static List<AccumuloColumnConstraint> getColumnConstraints(String rowIdName, TupleDomain<ColumnHandle> constraint)
     {
         ImmutableList.Builder<AccumuloColumnConstraint> constraintBuilder = ImmutableList.builder();
-        for (ColumnDomain<ColumnHandle> columnDomain : constraint.getColumnDomains().get()) {
-            AccumuloColumnHandle columnHandle = (AccumuloColumnHandle) columnDomain.getColumn();
+        constraint.getDomains().orElseThrow().forEach((handle, domain) -> {
+            AccumuloColumnHandle columnHandle = (AccumuloColumnHandle) handle;
 
-            if (!columnHandle.getName().equals(rowIdName)) {
+            if (!columnHandle.name().equals(rowIdName)) {
                 // Family and qualifier will exist for non-row ID columns
                 constraintBuilder.add(new AccumuloColumnConstraint(
-                        columnHandle.getName(),
-                        columnHandle.getFamily().get(),
-                        columnHandle.getQualifier().get(),
-                        Optional.of(columnDomain.getDomain()),
-                        columnHandle.isIndexed()));
+                        columnHandle.name(),
+                        columnHandle.family().get(),
+                        columnHandle.qualifier().get(),
+                        Optional.of(domain),
+                        columnHandle.indexed()));
             }
-        }
+        });
 
         return constraintBuilder.build();
     }

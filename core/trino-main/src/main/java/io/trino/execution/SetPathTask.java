@@ -14,20 +14,18 @@
 package io.trino.execution;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.client.ClientCapabilities;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.Metadata;
-import io.trino.security.AccessControl;
 import io.trino.spi.TrinoException;
 import io.trino.sql.SqlPath;
 import io.trino.sql.SqlPathElement;
 import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.SetPath;
-import io.trino.transaction.TransactionManager;
 
 import java.util.List;
-import java.util.Optional;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.metadata.MetadataUtil.getRequiredCatalogHandle;
@@ -35,10 +33,19 @@ import static io.trino.spi.StandardErrorCode.MISSING_CATALOG_NAME;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
 import static java.util.Locale.ENGLISH;
+import static java.util.Objects.requireNonNull;
 
 public class SetPathTask
         implements DataDefinitionTask<SetPath>
 {
+    private final Metadata metadata;
+
+    @Inject
+    public SetPathTask(Metadata metadata)
+    {
+        this.metadata = requireNonNull(metadata, "metadata is null");
+    }
+
     @Override
     public String getName()
     {
@@ -48,9 +55,6 @@ public class SetPathTask
     @Override
     public ListenableFuture<Void> execute(
             SetPath statement,
-            TransactionManager transactionManager,
-            Metadata metadata,
-            AccessControl accessControl,
             QueryStateMachine stateMachine,
             List<Expression> parameters,
             WarningCollector warningCollector)
@@ -62,9 +66,8 @@ public class SetPathTask
         }
 
         // convert to IR before setting HTTP headers - ensures that the representations of all path objects outside the parser remain consistent
-        SqlPath sqlPath = new SqlPath(Optional.of(statement.getPathSpecification().toString()));
-
-        for (SqlPathElement element : sqlPath.getParsedPath()) {
+        String rawPath = statement.getPathSpecification().toString();
+        for (SqlPathElement element : SqlPath.parsePath(rawPath)) {
             if (element.getCatalog().isEmpty() && session.getCatalog().isEmpty()) {
                 throw semanticException(MISSING_CATALOG_NAME, statement, "Catalog must be specified for each path element when session catalog is not set");
             }
@@ -74,7 +77,7 @@ public class SetPathTask
                 getRequiredCatalogHandle(metadata, session, statement, catalogName);
             });
         }
-        stateMachine.setSetPath(sqlPath.toString());
+        stateMachine.setSetPath(rawPath);
         return immediateVoidFuture();
     }
 }

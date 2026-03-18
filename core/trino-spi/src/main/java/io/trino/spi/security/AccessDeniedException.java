@@ -14,9 +14,12 @@
 package io.trino.spi.security;
 
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.EntityKindAndName;
+import io.trino.spi.function.FunctionKind;
 
 import java.security.Principal;
 import java.util.Collection;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
@@ -118,6 +121,26 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot access catalog %s%s", catalogName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyCreateCatalog(String catalogName)
+    {
+        denyCreateCatalog(catalogName, null);
+    }
+
+    public static void denyCreateCatalog(String catalogName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot create catalog %s%s", catalogName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denyDropCatalog(String catalogName)
+    {
+        denyDropCatalog(catalogName, null);
+    }
+
+    public static void denyDropCatalog(String catalogName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot drop catalog %s%s", catalogName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyCreateSchema(String schemaName)
     {
         denyCreateSchema(schemaName, null);
@@ -150,7 +173,12 @@ public class AccessDeniedException
 
     public static void denySetSchemaAuthorization(String schemaName, TrinoPrincipal principal)
     {
-        throw new AccessDeniedException(format("Cannot set authorization for schema %s to %s", schemaName, principal));
+        denySetSchemaAuthorization(schemaName, principal, null);
+    }
+
+    public static void denySetSchemaAuthorization(String schemaName, TrinoPrincipal principal, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot set authorization for schema %s to %s%s", schemaName, principal, formatExtraInfo(extraInfo)));
     }
 
     public static void denyShowSchemas()
@@ -165,7 +193,12 @@ public class AccessDeniedException
 
     public static void denyShowCreateSchema(String schemaName)
     {
-        throw new AccessDeniedException(format("Cannot show create schema for %s", schemaName));
+        denyShowCreateSchema(schemaName, null);
+    }
+
+    public static void denyShowCreateSchema(String schemaName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot show create schema for %s%s", schemaName, formatExtraInfo(extraInfo)));
     }
 
     public static void denyShowCreateTable(String tableName)
@@ -228,6 +261,16 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot comment table to %s%s", tableName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyCommentView(String viewName)
+    {
+        denyCommentView(viewName, null);
+    }
+
+    public static void denyCommentView(String viewName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot comment view to %s%s", viewName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyCommentColumn(String tableName)
     {
         denyCommentColumn(tableName, null);
@@ -253,6 +296,11 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot show columns of table %s", tableName));
     }
 
+    public static void denyShowColumns(String tableName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot show columns of table %s%s", tableName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyAddColumn(String tableName)
     {
         denyAddColumn(tableName, null);
@@ -273,9 +321,24 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot drop a column from table %s%s", tableName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyAlterColumn(String tableName)
+    {
+        denyAlterColumn(tableName, null);
+    }
+
+    public static void denyAlterColumn(String tableName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot alter a column for table %s%s", tableName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denySetTableAuthorization(String tableName, TrinoPrincipal principal)
     {
-        throw new AccessDeniedException(format("Cannot set authorization for table %s to %s", tableName, principal));
+        denySetTableAuthorization(tableName, principal, null);
+    }
+
+    public static void denySetTableAuthorization(String tableName, TrinoPrincipal principal, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot set authorization for table %s to %s%s", tableName, principal, formatExtraInfo(extraInfo)));
     }
 
     public static void denyRenameColumn(String tableName)
@@ -318,6 +381,16 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot delete from table %s%s", tableName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyTruncateTable(String tableName)
+    {
+        denyTruncateTable(tableName, null);
+    }
+
+    public static void denyTruncateTable(String tableName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot truncate table %s%s", tableName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyUpdateTableColumns(String tableName, Set<String> updatedColumnNames)
     {
         denyUpdateTableColumns(tableName, updatedColumnNames, null);
@@ -353,16 +426,6 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("View owner '%s' cannot create view that selects from %s%s", identity.getUser(), sourceName, formatExtraInfo(extraInfo)));
     }
 
-    public static void denyGrantExecuteFunctionPrivilege(String functionName, Identity identity, Identity grantee)
-    {
-        denyGrantExecuteFunctionPrivilege(functionName, identity, format("user '%s'", grantee.getUser()));
-    }
-
-    public static void denyGrantExecuteFunctionPrivilege(String functionName, Identity identity, String grantee)
-    {
-        throw new AccessDeniedException(format("'%s' cannot grant '%s' execution to %s", identity.getUser(), functionName, grantee));
-    }
-
     public static void denyRenameView(String viewName, String newViewName)
     {
         denyRenameView(viewName, newViewName, null);
@@ -375,7 +438,12 @@ public class AccessDeniedException
 
     public static void denySetViewAuthorization(String viewName, TrinoPrincipal principal)
     {
-        throw new AccessDeniedException(format("Cannot set authorization for view %s to %s", viewName, principal));
+        denySetViewAuthorization(viewName, principal, null);
+    }
+
+    public static void denySetViewAuthorization(String viewName, TrinoPrincipal principal, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot set authorization for view %s to %s%s", viewName, principal, formatExtraInfo(extraInfo)));
     }
 
     public static void denyDropView(String viewName)
@@ -386,16 +454,6 @@ public class AccessDeniedException
     public static void denyDropView(String viewName, String extraInfo)
     {
         throw new AccessDeniedException(format("Cannot drop view %s%s", viewName, formatExtraInfo(extraInfo)));
-    }
-
-    public static void denySelectView(String viewName)
-    {
-        denySelectView(viewName, null);
-    }
-
-    public static void denySelectView(String viewName, String extraInfo)
-    {
-        throw new AccessDeniedException(format("Cannot select from view %s%s", viewName, formatExtraInfo(extraInfo)));
     }
 
     public static void denyCreateMaterializedView(String materializedViewName)
@@ -416,6 +474,16 @@ public class AccessDeniedException
     public static void denyRefreshMaterializedView(String materializedViewName, String extraInfo)
     {
         throw new AccessDeniedException(format("Cannot refresh materialized view %s%s", materializedViewName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denySetMaterializedViewProperties(String materializedViewName)
+    {
+        denySetMaterializedViewProperties(materializedViewName, null);
+    }
+
+    public static void denySetMaterializedViewProperties(String materializedViewName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot set properties of materialized view %s%s", materializedViewName, formatExtraInfo(extraInfo)));
     }
 
     public static void denyDropMaterializedView(String materializedViewName)
@@ -448,6 +516,16 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot grant privilege %s on schema %s%s", privilege, schemaName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyDenySchemaPrivilege(String privilege, String schemaName)
+    {
+        denyDenySchemaPrivilege(privilege, schemaName, null);
+    }
+
+    public static void denyDenySchemaPrivilege(String privilege, String schemaName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot deny privilege %s on schema %s%s", privilege, schemaName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyRevokeSchemaPrivilege(String privilege, String schemaName)
     {
         denyRevokeSchemaPrivilege(privilege, schemaName, null);
@@ -468,6 +546,16 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot grant privilege %s on table %s%s", privilege, tableName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyDenyTablePrivilege(String privilege, String tableName)
+    {
+        denyDenyTablePrivilege(privilege, tableName, null);
+    }
+
+    public static void denyDenyTablePrivilege(String privilege, String tableName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot deny privilege %s on table %s%s", privilege, tableName, formatExtraInfo(extraInfo)));
+    }
+
     public static void denyRevokeTablePrivilege(String privilege, String tableName)
     {
         denyRevokeTablePrivilege(privilege, tableName, null);
@@ -478,14 +566,49 @@ public class AccessDeniedException
         throw new AccessDeniedException(format("Cannot revoke privilege %s on table %s%s", privilege, tableName, formatExtraInfo(extraInfo)));
     }
 
+    public static void denyGrantEntityPrivilege(String privilege, EntityKindAndName entity)
+    {
+        denyGrantEntityPrivilege(privilege, entity, null);
+    }
+
+    public static void denyGrantEntityPrivilege(String privilege, EntityKindAndName entity, String extraInfo)
+    {
+        entityPrivilegeException("grant", privilege, entity, extraInfo);
+    }
+
+    public static void denyDenyEntityPrivilege(String privilege, EntityKindAndName entity)
+    {
+        denyDenyEntityPrivilege(privilege, entity, null);
+    }
+
+    public static void denyDenyEntityPrivilege(String privilege, EntityKindAndName entity, String extraInfo)
+    {
+        entityPrivilegeException("deny", privilege, entity, extraInfo);
+    }
+
+    public static void denyRevokeEntityPrivilege(String privilege, EntityKindAndName entity)
+    {
+        denyRevokeEntityPrivilege(privilege, entity, null);
+    }
+
+    public static void denyRevokeEntityPrivilege(String privilege, EntityKindAndName entity, String extraInfo)
+    {
+        entityPrivilegeException("revoke", privilege, entity, extraInfo);
+    }
+
+    private static void entityPrivilegeException(String operation, String privilege, EntityKindAndName entity, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot %s privilege %s on %s %s%s",
+                operation,
+                privilege,
+                entity.entityKind().toLowerCase(Locale.ROOT),
+                entity.name(),
+                formatExtraInfo(extraInfo)));
+    }
+
     public static void denyShowRoles()
     {
         throw new AccessDeniedException("Cannot show roles");
-    }
-
-    public static void denyShowRoleAuthorizationDescriptors()
-    {
-        throw new AccessDeniedException("Cannot show role authorization descriptors");
     }
 
     public static void denyShowCurrentRoles()
@@ -560,12 +683,67 @@ public class AccessDeniedException
 
     public static void denyExecuteProcedure(String procedureName)
     {
-        throw new AccessDeniedException(format("Cannot execute procedure %s", procedureName));
+        denyExecuteProcedure(procedureName, null);
+    }
+
+    public static void denyExecuteProcedure(String procedureName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot execute procedure %s%s", procedureName, formatExtraInfo(extraInfo)));
     }
 
     public static void denyExecuteFunction(String functionName)
     {
         throw new AccessDeniedException(format("Cannot execute function %s", functionName));
+    }
+
+    public static void denyExecuteFunction(String functionName, FunctionKind functionKind, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot execute %s function %s%s", functionKind.name().toLowerCase(Locale.ROOT), functionName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denyExecuteTableProcedure(String tableName, String procedureName)
+    {
+        throw new AccessDeniedException(format("Cannot execute table procedure %s on %s", procedureName, tableName));
+    }
+
+    public static void denyShowFunctions(String schemaName)
+    {
+        denyShowFunctions(schemaName, null);
+    }
+
+    public static void denyShowFunctions(String schemaName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot show functions of schema %s%s", schemaName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denyCreateFunction(String functionName)
+    {
+        denyCreateFunction(functionName, null);
+    }
+
+    public static void denyCreateFunction(String functionName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot create function %s%s", functionName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denyDropFunction(String functionName)
+    {
+        denyDropFunction(functionName, null);
+    }
+
+    public static void denyDropFunction(String functionName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot drop function %s%s", functionName, formatExtraInfo(extraInfo)));
+    }
+
+    public static void denyShowCreateFunction(String functionName)
+    {
+        denyShowCreateFunction(functionName, null);
+    }
+
+    public static void denyShowCreateFunction(String functionName, String extraInfo)
+    {
+        throw new AccessDeniedException(format("Cannot show create function for %s%s", functionName, formatExtraInfo(extraInfo)));
     }
 
     private static Object formatExtraInfo(String extraInfo)

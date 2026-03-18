@@ -15,9 +15,11 @@ package io.trino.operator;
 
 import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
+import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
+import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.geospatial.Rectangle;
 import io.trino.operator.SpatialIndexBuilderOperator.SpatialPredicate;
@@ -32,7 +34,6 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
-import io.trino.sql.analyzer.FeaturesConfig;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.gen.JoinCompiler.LookupSourceSupplierFactory;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
@@ -42,17 +43,14 @@ import it.unimi.dsi.fastutil.Swapper;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
-import org.openjdk.jol.info.ClassLayout;
 
-import javax.inject.Inject;
-
-import java.util.Arrays;
+import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalDouble;
 import java.util.OptionalInt;
-import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -60,10 +58,13 @@ import java.util.stream.Stream;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
 import static io.trino.operator.SyntheticAddress.decodePosition;
 import static io.trino.operator.SyntheticAddress.decodeSliceIndex;
 import static io.trino.operator.SyntheticAddress.encodeSyntheticAddress;
+import static io.trino.operator.join.JoinUtils.getSingleBigintJoinChannel;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static java.util.Objects.requireNonNull;
 
@@ -79,7 +80,7 @@ import static java.util.Objects.requireNonNull;
 public class PagesIndex
         implements Swapper
 {
-    private static final int INSTANCE_SIZE = ClassLayout.parseClass(PagesIndex.class).instanceSize();
+    private static final int INSTANCE_SIZE = instanceSize(PagesIndex.class);
     private static final Logger log = Logger.get(PagesIndex.class);
 
     private final OrderingCompiler orderingCompiler;
@@ -92,6 +93,7 @@ public class PagesIndex
     private final IntArrayList positionCounts;
     private final boolean eagerCompact;
 
+    private int modificationCount; // may overflow, doesn't matter
     private int pageCount;
     private int nextBlockToCompact;
     private int positionCount;
@@ -134,19 +136,25 @@ public class PagesIndex
     {
         public static final TypeOperators TYPE_OPERATORS = new TypeOperators();
         private static final OrderingCompiler ORDERING_COMPILER = new OrderingCompiler(TYPE_OPERATORS);
-        private static final JoinCompiler JOIN_COMPILER = new JoinCompiler(TYPE_OPERATORS);
+        private final JoinCompiler joinCompiler;
         private static final BlockTypeOperators TYPE_OPERATOR_FACTORY = new BlockTypeOperators(TYPE_OPERATORS);
         private final boolean eagerCompact;
 
         public TestingFactory(boolean eagerCompact)
         {
+            this(eagerCompact, true);
+        }
+
+        public TestingFactory(boolean eagerCompact, boolean enableSingleChannelBigintLookupSource)
+        {
             this.eagerCompact = eagerCompact;
+            joinCompiler = new JoinCompiler(TYPE_OPERATORS, enableSingleChannelBigintLookupSource);
         }
 
         @Override
         public PagesIndex newPagesIndex(List<Type> types, int expectedPositions)
         {
-            return new PagesIndex(ORDERING_COMPILER, JOIN_COMPILER, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
+            return new PagesIndex(ORDERING_COMPILER, joinCompiler, TYPE_OPERATOR_FACTORY, types, expectedPositions, eagerCompact);
         }
     }
 
@@ -163,7 +171,7 @@ public class PagesIndex
         {
             this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
             this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
-            this.eagerCompact = requireNonNull(featuresConfig, "featuresConfig is null").isPagesIndexEagerCompactionEnabled();
+            this.eagerCompact = featuresConfig.isPagesIndexEagerCompactionEnabled();
             this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         }
 
@@ -196,6 +204,7 @@ public class PagesIndex
 
     public void clear()
     {
+        modificationCount++;
         for (ObjectArrayList<Block> channel : channels) {
             channel.clear();
             channel.trim();
@@ -205,12 +214,16 @@ public class PagesIndex
         positionCount = 0;
         nextBlockToCompact = 0;
         pagesMemorySize = 0;
+        positionCounts.clear();
+        positionCounts.trim();
+        pageCount = 0;
 
         estimatedSize = calculateEstimatedSize();
     }
 
     public void addPage(Page page)
     {
+        modificationCount++;
         // ignore empty pages
         if (page.getPositionCount() == 0) {
             return;
@@ -230,14 +243,14 @@ public class PagesIndex
             pagesMemorySize += block.getRetainedSizeInBytes();
         }
 
-        for (int position = 0; position < page.getPositionCount(); position++) {
-            long sliceAddress = encodeSyntheticAddress(pageIndex, position);
+        // this uses a long[] internally, so cap size to a nice round number for safety
+        int resultingSize = valueAddresses.size() + page.getPositionCount();
+        if (resultingSize < 0 || resultingSize >= 2_000_000_000) {
+            throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of pages index cannot exceed 2 billion entries");
+        }
 
-            // this uses a long[] internally, so cap size to a nice round number for safety
-            if (valueAddresses.size() >= 2_000_000_000) {
-                throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of pages index cannot exceed 2 billion entries");
-            }
-            valueAddresses.add(sliceAddress);
+        for (int position = 0; position < page.getPositionCount(); position++) {
+            valueAddresses.add(encodeSyntheticAddress(pageIndex, position));
         }
         estimatedSize = calculateEstimatedSize();
     }
@@ -249,6 +262,7 @@ public class PagesIndex
 
     public void compact()
     {
+        modificationCount++;
         if (eagerCompact || channels.length == 0) {
             return;
         }
@@ -285,26 +299,27 @@ public class PagesIndex
     @Override
     public void swap(int a, int b)
     {
+        // Not changing modificationCount. This is part of sorting and we change modificationCount for sorting only once.
+        // TODO remove the method from PagesIndex interface
         long[] elements = valueAddresses.elements();
         long temp = elements[a];
         elements[a] = elements[b];
         elements[b] = temp;
     }
 
-    public int buildPage(int position, int[] outputChannels, PageBuilder pageBuilder)
+    private int buildPage(int position, int endPosition, PageBuilder pageBuilder)
     {
-        while (!pageBuilder.isFull() && position < positionCount) {
+        while (!pageBuilder.isFull() && position < endPosition) {
             long pageAddress = valueAddresses.getLong(position);
             int blockIndex = decodeSliceIndex(pageAddress);
             int blockPosition = decodePosition(pageAddress);
 
             // append the row
             pageBuilder.declarePosition();
-            for (int i = 0; i < outputChannels.length; i++) {
-                int outputChannel = outputChannels[i];
-                Type type = types.get(outputChannel);
-                Block block = this.channels[outputChannel].get(blockIndex);
-                type.appendTo(block, blockPosition, pageBuilder.getBlockBuilder(i));
+            for (int channel = 0; channel < channels.length; channel++) {
+                Type type = types.get(channel);
+                Block block = channels[channel].get(blockIndex);
+                type.appendTo(block, blockPosition, pageBuilder.getBlockBuilder(channel));
             }
 
             position++;
@@ -386,6 +401,18 @@ public class PagesIndex
         return block.getSingleValueBlock(blockPosition);
     }
 
+    public Block getRawBlock(int channel, int position)
+    {
+        long pageAddress = valueAddresses.getLong(position);
+        return channels[channel].get(decodeSliceIndex(pageAddress));
+    }
+
+    public int getRawBlockPosition(int position)
+    {
+        long pageAddress = valueAddresses.getLong(position);
+        return decodePosition(pageAddress);
+    }
+
     public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
         sort(sortChannels, sortOrders, 0, getPositionCount());
@@ -393,10 +420,11 @@ public class PagesIndex
 
     public void sort(List<Integer> sortChannels, List<SortOrder> sortOrders, int startPosition, int endPosition)
     {
+        modificationCount++;
         createPagesIndexComparator(sortChannels, sortOrders).sort(this, startPosition, endPosition);
     }
 
-    public boolean positionNotDistinctFromPosition(PagesHashStrategy partitionHashStrategy, int leftPosition, int rightPosition)
+    public boolean positionIdenticalToPosition(PagesHashStrategy partitionHashStrategy, int leftPosition, int rightPosition)
     {
         long leftAddress = valueAddresses.getLong(leftPosition);
         int leftPageIndex = decodeSliceIndex(leftAddress);
@@ -406,16 +434,16 @@ public class PagesIndex
         int rightPageIndex = decodeSliceIndex(rightAddress);
         int rightPagePosition = decodePosition(rightAddress);
 
-        return partitionHashStrategy.positionNotDistinctFromPosition(leftPageIndex, leftPagePosition, rightPageIndex, rightPagePosition);
+        return partitionHashStrategy.positionIdenticalToPosition(leftPageIndex, leftPagePosition, rightPageIndex, rightPagePosition);
     }
 
-    public boolean positionNotDistinctFromRow(PagesHashStrategy pagesHashStrategy, int indexPosition, int rightPosition, Page rightPage)
+    public boolean positionIdenticalToRow(PagesHashStrategy pagesHashStrategy, int indexPosition, int rightPosition, Page rightPage)
     {
         long pageAddress = valueAddresses.getLong(indexPosition);
         int pageIndex = decodeSliceIndex(pageAddress);
         int pagePosition = decodePosition(pageAddress);
 
-        return pagesHashStrategy.positionNotDistinctFromRow(pageIndex, pagePosition, rightPosition, rightPage);
+        return pagesHashStrategy.positionIdenticalToRow(pageIndex, pagePosition, rightPosition, rightPage);
     }
 
     private PagesIndexOrdering createPagesIndexComparator(List<Integer> sortChannels, List<SortOrder> sortOrders)
@@ -436,7 +464,7 @@ public class PagesIndex
         return createPagesHashStrategy(joinChannels, hashChannel, Optional.empty());
     }
 
-    public PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels, OptionalInt hashChannel, Optional<List<Integer>> outputChannels)
+    private PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels, OptionalInt hashChannel, Optional<List<Integer>> outputChannels)
     {
         try {
             return joinCompiler.compilePagesHashStrategyFactory(types, joinChannels, outputChannels)
@@ -449,7 +477,7 @@ public class PagesIndex
         // if compilation fails, use interpreter
         return new SimplePagesHashStrategy(
                 types,
-                outputChannels.orElse(rangeList(types.size())),
+                outputChannels.orElseGet(() -> rangeList(types.size())),
                 ImmutableList.copyOf(channels),
                 joinChannels,
                 hashChannel,
@@ -471,13 +499,14 @@ public class PagesIndex
             Optional<Integer> sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories)
     {
-        return createLookupSourceSupplier(session, joinChannels, hashChannel, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.empty());
+        return createLookupSourceSupplier(session, joinChannels, hashChannel, filterFunctionFactory, sortChannel, searchFunctionFactories, Optional.empty(), defaultHashArraySizeSupplier());
     }
 
     public PagesSpatialIndexSupplier createPagesSpatialIndex(
             Session session,
             int geometryChannel,
             Optional<Integer> radiusChannel,
+            OptionalDouble constantRadius,
             Optional<Integer> partitionChannel,
             SpatialPredicate spatialRelationshipTest,
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
@@ -485,8 +514,8 @@ public class PagesIndex
             Map<Integer, Rectangle> partitions)
     {
         // TODO probably shouldn't copy to reduce memory and for memory accounting's sake
-        List<List<Block>> channels = ImmutableList.copyOf(this.channels);
-        return new PagesSpatialIndexSupplier(session, valueAddresses, types, outputChannels, channels, geometryChannel, radiusChannel, partitionChannel, spatialRelationshipTest, filterFunctionFactory, partitions);
+        List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
+        return new PagesSpatialIndexSupplier(session, valueAddresses, types, outputChannels, channels, geometryChannel, radiusChannel, constantRadius, partitionChannel, spatialRelationshipTest, filterFunctionFactory, partitions);
     }
 
     public LookupSourceSupplier createLookupSourceSupplier(
@@ -496,9 +525,10 @@ public class PagesIndex
             Optional<JoinFilterFunctionFactory> filterFunctionFactory,
             Optional<Integer> sortChannel,
             List<JoinFilterFunctionFactory> searchFunctionFactories,
-            Optional<List<Integer>> outputChannels)
+            Optional<List<Integer>> outputChannels,
+            HashArraySizeSupplier hashArraySizeSupplier)
     {
-        List<List<Block>> channels = ImmutableList.copyOf(this.channels);
+        List<ObjectArrayList<Block>> channels = ImmutableList.copyOf(this.channels);
         if (!joinChannels.isEmpty()) {
             // todo compiled implementation of lookup join does not support when we are joining with empty join channels.
             // This code path will trigger only for OUTER joins. To fix that we need to add support for
@@ -512,13 +542,13 @@ public class PagesIndex
                     hashChannel,
                     filterFunctionFactory,
                     sortChannel,
-                    searchFunctionFactories);
+                    searchFunctionFactories,
+                    hashArraySizeSupplier);
         }
 
-        // if compilation fails
         PagesHashStrategy hashStrategy = new SimplePagesHashStrategy(
                 types,
-                outputChannels.orElse(rangeList(types.size())),
+                outputChannels.orElseGet(() -> rangeList(types.size())),
                 channels,
                 joinChannels,
                 hashChannel,
@@ -532,10 +562,12 @@ public class PagesIndex
                 channels,
                 filterFunctionFactory,
                 sortChannel,
-                searchFunctionFactories);
+                searchFunctionFactories,
+                hashArraySizeSupplier,
+                OptionalInt.empty());
     }
 
-    private List<Integer> rangeList(int endExclusive)
+    private static List<Integer> rangeList(int endExclusive)
     {
         return IntStream.range(0, endExclusive)
                 .boxed()
@@ -556,12 +588,16 @@ public class PagesIndex
     {
         return new AbstractIterator<>()
         {
+            private final int startingModificationCount = modificationCount;
             private int currentPage;
 
             @Override
             protected Page computeNext()
             {
                 if (currentPage == pageCount) {
+                    if (startingModificationCount != modificationCount) {
+                        throw new ConcurrentModificationException("PagesIndex mutated during iteration: %s != %s".formatted(startingModificationCount, modificationCount));
+                    }
                     return endOfData();
                 }
 
@@ -578,21 +614,39 @@ public class PagesIndex
 
     public Iterator<Page> getSortedPages()
     {
+        return getSortedPagesFromRange(0, positionCount);
+    }
+
+    /**
+     * Get sorted pages from the specified section of the PagesIndex.
+     *
+     * @param start start position of the section, inclusive
+     * @param end end position of the section, exclusive
+     * @return iterator of pages
+     */
+    public Iterator<Page> getSortedPages(int start, int end)
+    {
+        checkArgument(start >= 0 && end <= positionCount, "position range out of bounds");
+        checkArgument(start <= end, "invalid position range");
+        return getSortedPagesFromRange(start, end);
+    }
+
+    private Iterator<Page> getSortedPagesFromRange(int start, int end)
+    {
         return new AbstractIterator<>()
         {
-            private int currentPosition;
+            private final int startingModificationCount = modificationCount;
+            private int currentPosition = start;
             private final PageBuilder pageBuilder = new PageBuilder(types);
-            private final int[] outputChannels = new int[types.size()];
-
-            {
-                Arrays.setAll(outputChannels, IntUnaryOperator.identity());
-            }
 
             @Override
             public Page computeNext()
             {
-                currentPosition = buildPage(currentPosition, outputChannels, pageBuilder);
+                currentPosition = buildPage(currentPosition, end, pageBuilder);
                 if (pageBuilder.isEmpty()) {
+                    if (startingModificationCount != modificationCount) {
+                        throw new ConcurrentModificationException("PagesIndex mutated during iteration: %s != %s".formatted(startingModificationCount, modificationCount));
+                    }
                     return endOfData();
                 }
                 Page page = pageBuilder.build();
@@ -600,5 +654,24 @@ public class PagesIndex
                 return page;
             }
         };
+    }
+
+    public long getEstimatedMemoryRequiredToCreateLookupSource(
+            HashArraySizeSupplier hashArraySizeSupplier,
+            Optional<Integer> sortChannel,
+            List<Integer> joinChannels)
+    {
+        // channels and valueAddresses are shared between PagesIndex and JoinHashSupplier and are accounted as part of lookupSourceEstimatedRetainedSizeInBytes
+        long lookupSourceEstimatedRetainedSizeInBytes = JoinHashSupplier.getEstimatedRetainedSizeInBytes(
+                positionCount,
+                valueAddresses,
+                ImmutableList.copyOf(channels),
+                pagesMemorySize,
+                sortChannel,
+                getSingleBigintJoinChannel(joinChannels, types),
+                hashArraySizeSupplier);
+        // PageIndex is retained during LookupSource creation, hence any extra memory retained by the PagesIndex must be accounted here
+        long pagesIndexAdditionalRetainedSizeInBytes = INSTANCE_SIZE + sizeOf(positionCounts.elements());
+        return pagesIndexAdditionalRetainedSizeInBytes + lookupSourceEstimatedRetainedSizeInBytes;
     }
 }

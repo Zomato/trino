@@ -14,7 +14,7 @@
 package io.trino.plugin.raptor.legacy.backup;
 
 import com.google.common.collect.ImmutableMap;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.net.URI;
 import java.util.Map;
@@ -35,9 +35,7 @@ public class TestHttpBackupConfig
     @Test
     public void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = new ImmutableMap.Builder<String, String>()
-                .put("backup.http.uri", "http://example.net:8080")
-                .build();
+        Map<String, String> properties = ImmutableMap.of("backup.http.uri", "http://example.net:8080");
 
         HttpBackupConfig expected = new HttpBackupConfig()
                 .setUri(URI.create("http://example.net:8080"));

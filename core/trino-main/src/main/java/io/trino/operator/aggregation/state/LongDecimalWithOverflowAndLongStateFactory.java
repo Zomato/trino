@@ -14,8 +14,14 @@
 package io.trino.operator.aggregation.state;
 
 import io.trino.array.LongBigArray;
+import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateFactory;
-import org.openjdk.jol.info.ClassLayout;
+import jakarta.annotation.Nullable;
+
+import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static java.lang.System.arraycopy;
 
 public class LongDecimalWithOverflowAndLongStateFactory
         implements AccumulatorStateFactory<LongDecimalWithOverflowAndLongState>
@@ -27,35 +33,32 @@ public class LongDecimalWithOverflowAndLongStateFactory
     }
 
     @Override
-    public Class<? extends LongDecimalWithOverflowAndLongState> getSingleStateClass()
-    {
-        return SingleLongDecimalWithOverflowAndLongState.class;
-    }
-
-    @Override
     public LongDecimalWithOverflowAndLongState createGroupedState()
     {
         return new GroupedLongDecimalWithOverflowAndLongState();
     }
 
-    @Override
-    public Class<? extends LongDecimalWithOverflowAndLongState> getGroupedStateClass()
-    {
-        return GroupedLongDecimalWithOverflowAndLongState.class;
-    }
-
-    public static class GroupedLongDecimalWithOverflowAndLongState
-            extends LongDecimalWithOverflowStateFactory.GroupedLongDecimalWithOverflowState
+    private static final class GroupedLongDecimalWithOverflowAndLongState
+            extends AbstractGroupedAccumulatorState
             implements LongDecimalWithOverflowAndLongState
     {
-        private static final int INSTANCE_SIZE = ClassLayout.parseClass(GroupedLongDecimalWithOverflowAndLongState.class).instanceSize();
+        private static final int INSTANCE_SIZE = instanceSize(GroupedLongDecimalWithOverflowAndLongState.class);
         private final LongBigArray longs = new LongBigArray();
+        /**
+         * Stores 128-bit decimals as pairs of longs
+         */
+        private final LongBigArray unscaledDecimals = new LongBigArray();
+        @Nullable
+        private LongBigArray overflows; // lazily initialized on the first overflow
 
         @Override
-        public void ensureCapacity(long size)
+        public void ensureCapacity(int size)
         {
             longs.ensureCapacity(size);
-            super.ensureCapacity(size);
+            unscaledDecimals.ensureCapacity(size * 2L);
+            if (overflows != null) {
+                overflows.ensureCapacity(size);
+            }
         }
 
         @Override
@@ -77,19 +80,80 @@ public class LongDecimalWithOverflowAndLongStateFactory
         }
 
         @Override
+        public long[] getDecimalArray()
+        {
+            return unscaledDecimals.getSegment(getGroupId() * 2L);
+        }
+
+        @Override
+        public int getDecimalArrayOffset()
+        {
+            return unscaledDecimals.getOffset(getGroupId() * 2L);
+        }
+
+        @Override
+        public long getOverflow()
+        {
+            if (overflows == null) {
+                return 0;
+            }
+            return overflows.get(getGroupId());
+        }
+
+        @Override
+        public void setOverflow(long overflow)
+        {
+            // setOverflow(0) must overwrite any existing overflow value
+            if (overflow == 0 && overflows == null) {
+                return;
+            }
+            long groupId = getGroupId();
+            if (overflows == null) {
+                overflows = new LongBigArray();
+                overflows.ensureCapacity(longs.getCapacity());
+            }
+            overflows.set(groupId, overflow);
+        }
+
+        @Override
+        public void addOverflow(long overflow)
+        {
+            if (overflow != 0) {
+                long groupId = getGroupId();
+                if (overflows == null) {
+                    overflows = new LongBigArray();
+                    overflows.ensureCapacity(longs.getCapacity());
+                }
+                overflows.add(groupId, overflow);
+            }
+        }
+
+        @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + isNotNull.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf());
+            return INSTANCE_SIZE + longs.sizeOf() + unscaledDecimals.sizeOf() + (overflows == null ? 0 : overflows.sizeOf());
         }
     }
 
-    public static class SingleLongDecimalWithOverflowAndLongState
-            extends LongDecimalWithOverflowStateFactory.SingleLongDecimalWithOverflowState
+    private static final class SingleLongDecimalWithOverflowAndLongState
             implements LongDecimalWithOverflowAndLongState
     {
-        private static final int INSTANCE_SIZE = ClassLayout.parseClass(SingleLongDecimalWithOverflowAndLongState.class).instanceSize();
+        private static final int INSTANCE_SIZE = instanceSize(SingleLongDecimalWithOverflowAndLongState.class);
+        private static final int SIZE = (int) sizeOf(new long[2]) + SIZE_OF_LONG + SIZE_OF_LONG;
 
-        protected long longValue;
+        private final long[] unscaledDecimal = new long[2];
+        private long longValue;
+        private long overflow;
+
+        public SingleLongDecimalWithOverflowAndLongState() {}
+
+        // for copying
+        private SingleLongDecimalWithOverflowAndLongState(long[] unscaledDecimal, long longValue, long overflow)
+        {
+            arraycopy(unscaledDecimal, 0, this.unscaledDecimal, 0, 2);
+            this.longValue = longValue;
+            this.overflow = overflow;
+        }
 
         @Override
         public long getLong()
@@ -110,9 +174,45 @@ public class LongDecimalWithOverflowAndLongStateFactory
         }
 
         @Override
+        public long[] getDecimalArray()
+        {
+            return unscaledDecimal;
+        }
+
+        @Override
+        public int getDecimalArrayOffset()
+        {
+            return 0;
+        }
+
+        @Override
+        public long getOverflow()
+        {
+            return overflow;
+        }
+
+        @Override
+        public void setOverflow(long overflow)
+        {
+            this.overflow = overflow;
+        }
+
+        @Override
+        public void addOverflow(long overflow)
+        {
+            this.overflow += overflow;
+        }
+
+        @Override
         public long getEstimatedSize()
         {
             return INSTANCE_SIZE + SIZE;
+        }
+
+        @Override
+        public AccumulatorState copy()
+        {
+            return new SingleLongDecimalWithOverflowAndLongState(unscaledDecimal, longValue, overflow);
         }
     }
 }

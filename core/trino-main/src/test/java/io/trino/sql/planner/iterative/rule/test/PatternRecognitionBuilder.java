@@ -14,48 +14,32 @@
 package io.trino.sql.planner.iterative.rule.test;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import io.trino.spi.type.Type;
-import io.trino.sql.parser.ParsingOptions;
-import io.trino.sql.parser.SqlParser;
+import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
-import io.trino.sql.planner.SymbolAllocator;
+import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PatternRecognitionNode.Measure;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.RowsPerMatch;
+import io.trino.sql.planner.plan.SkipToPosition;
 import io.trino.sql.planner.plan.WindowNode;
-import io.trino.sql.planner.rowpattern.LogicalIndexExtractor;
-import io.trino.sql.planner.rowpattern.LogicalIndexExtractor.ExpressionAndValuePointers;
+import io.trino.sql.planner.rowpattern.ExpressionAndValuePointers;
+import io.trino.sql.planner.rowpattern.ValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.sql.planner.rowpattern.ir.IrRowPattern;
-import io.trino.sql.tree.DereferenceExpression;
-import io.trino.sql.tree.Expression;
-import io.trino.sql.tree.ExpressionRewriter;
-import io.trino.sql.tree.ExpressionTreeRewriter;
-import io.trino.sql.tree.GenericDataType;
-import io.trino.sql.tree.Identifier;
-import io.trino.sql.tree.LabelDereference;
-import io.trino.sql.tree.LambdaExpression;
-import io.trino.sql.tree.PatternRecognitionRelation.RowsPerMatch;
-import io.trino.sql.tree.RowDataType;
-import io.trino.sql.tree.SkipTo;
-import io.trino.sql.tree.SymbolReference;
 
-import java.util.AbstractMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
-import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.sql.analyzer.ExpressionTreeUtils.extractExpressions;
-import static io.trino.sql.tree.PatternRecognitionRelation.RowsPerMatch.ONE;
-import static io.trino.sql.tree.SkipTo.Position.PAST_LAST;
+import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
+import static io.trino.sql.planner.plan.SkipToPosition.PAST_LAST;
 
 public class PatternRecognitionBuilder
 {
@@ -63,15 +47,15 @@ public class PatternRecognitionBuilder
     private List<Symbol> partitionBy = ImmutableList.of();
     private Optional<OrderingScheme> orderBy = Optional.empty();
     private final Map<Symbol, WindowNode.Function> windowFunctions = new HashMap<>();
-    private final Map<Symbol, Map.Entry<String, Type>> measures = new HashMap<>();
+    private final Map<Symbol, Measure> measures = new HashMap<>();
     private Optional<WindowNode.Frame> commonBaseFrame = Optional.empty();
     private RowsPerMatch rowsPerMatch = ONE;
-    private Optional<IrLabel> skipToLabel = Optional.empty();
-    private SkipTo.Position skipToPosition = PAST_LAST;
+    private Set<IrLabel> skipToLabels = ImmutableSet.of();
+    private SkipToPosition skipToPosition = PAST_LAST;
     private boolean initial = true;
     private IrRowPattern pattern;
     private final Map<IrLabel, Set<IrLabel>> subsets = new HashMap<>();
-    private final Map<IrLabel, String> variableDefinitions = new HashMap<>();
+    private final Map<IrLabel, ExpressionAndValuePointers> variableDefinitions = new HashMap<>();
 
     public PatternRecognitionBuilder source(PlanNode source)
     {
@@ -97,10 +81,19 @@ public class PatternRecognitionBuilder
         return this;
     }
 
-    public PatternRecognitionBuilder addMeasure(Symbol symbol, String expression, Type type)
+    public PatternRecognitionBuilder addMeasure(Symbol symbol, Expression expression, Map<String, ValuePointer> pointers)
     {
-        this.measures.put(symbol, new AbstractMap.SimpleEntry<>(expression, type));
+        List<ExpressionAndValuePointers.Assignment> assignments = pointers.entrySet().stream()
+                .map(entry -> new ExpressionAndValuePointers.Assignment(new Symbol(symbol.type(), entry.getKey()), entry.getValue()))
+                .toList();
+
+        this.measures.put(symbol, new Measure(new ExpressionAndValuePointers(expression, assignments), symbol.type()));
         return this;
+    }
+
+    public PatternRecognitionBuilder addMeasure(Symbol symbol, Expression expression)
+    {
+        return addMeasure(symbol, expression, ImmutableMap.of());
     }
 
     public PatternRecognitionBuilder frame(WindowNode.Frame frame)
@@ -115,14 +108,14 @@ public class PatternRecognitionBuilder
         return this;
     }
 
-    public PatternRecognitionBuilder skipTo(SkipTo.Position position, IrLabel label)
+    public PatternRecognitionBuilder skipTo(SkipToPosition position, Set<IrLabel> labels)
     {
         this.skipToPosition = position;
-        this.skipToLabel = Optional.of(label);
+        this.skipToLabels = ImmutableSet.copyOf(labels);
         return this;
     }
 
-    public PatternRecognitionBuilder skipTo(SkipTo.Position position)
+    public PatternRecognitionBuilder skipTo(SkipToPosition position)
     {
         this.skipToPosition = position;
         return this;
@@ -146,10 +139,19 @@ public class PatternRecognitionBuilder
         return this;
     }
 
-    public PatternRecognitionBuilder addVariableDefinition(IrLabel name, String expression)
+    public PatternRecognitionBuilder addVariableDefinition(IrLabel name, Expression expression, Map<Symbol, ValuePointer> pointers)
     {
-        this.variableDefinitions.put(name, expression);
+        List<ExpressionAndValuePointers.Assignment> assignments = pointers.entrySet().stream()
+                .map(entry -> new ExpressionAndValuePointers.Assignment(entry.getKey(), entry.getValue()))
+                .toList();
+
+        this.variableDefinitions.put(name, new ExpressionAndValuePointers(expression, assignments));
         return this;
+    }
+
+    public PatternRecognitionBuilder addVariableDefinition(IrLabel name, Expression expression)
+    {
+        return addVariableDefinition(name, expression, ImmutableMap.of());
     }
 
     public PatternRecognitionNode build(PlanNodeIdAllocator idAllocator)
@@ -157,73 +159,18 @@ public class PatternRecognitionBuilder
         return new PatternRecognitionNode(
                 idAllocator.getNextId(),
                 source,
-                new WindowNode.Specification(partitionBy, orderBy),
+                new DataOrganizationSpecification(partitionBy, orderBy),
                 Optional.empty(),
                 ImmutableSet.of(),
                 0,
                 windowFunctions,
-                measures.entrySet().stream()
-                        .collect(toImmutableMap(Map.Entry::getKey, entry -> measure(entry.getValue()))),
+                measures,
                 commonBaseFrame,
                 rowsPerMatch,
-                skipToLabel,
+                skipToLabels,
                 skipToPosition,
                 initial,
                 pattern,
-                subsets,
-                variableDefinitions.entrySet().stream()
-                        .collect(toImmutableMap(Map.Entry::getKey, entry -> rewrite(entry.getValue()))));
-    }
-
-    private Measure measure(Map.Entry<String, Type> entry)
-    {
-        return new Measure(rewrite(entry.getKey()), entry.getValue());
-    }
-
-    private ExpressionAndValuePointers rewrite(String sql)
-    {
-        Expression expression = rewriteIdentifiers(new SqlParser().createExpression(sql, new ParsingOptions()));
-        Map<Symbol, Type> types = extractExpressions(ImmutableList.of(expression), SymbolReference.class).stream()
-                .collect(toImmutableMap(Symbol::from, reference -> BIGINT));
-        return LogicalIndexExtractor.rewrite(expression, subsets, new SymbolAllocator(types));
-    }
-
-    public static Expression rewriteIdentifiers(Expression expression)
-    {
-        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
-        {
-            @Override
-            public Expression rewriteDereferenceExpression(DereferenceExpression node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
-            {
-                checkArgument(node.getBase() instanceof Identifier, "chained dereferences not supported");
-                return new LabelDereference(((Identifier) node.getBase()).getCanonicalValue(), new SymbolReference(node.getField().getValue()));
-            }
-
-            @Override
-            public Expression rewriteIdentifier(Identifier node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
-            {
-                return new SymbolReference(node.getValue());
-            }
-
-            @Override
-            public Expression rewriteLambdaExpression(LambdaExpression node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
-            {
-                return new LambdaExpression(node.getArguments(), treeRewriter.rewrite(node.getBody(), context));
-            }
-
-            @Override
-            public Expression rewriteGenericDataType(GenericDataType node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
-            {
-                // do not rewrite identifiers within type parameters
-                return node;
-            }
-
-            @Override
-            public Expression rewriteRowDataType(RowDataType node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
-            {
-                // do not rewrite identifiers in field names
-                return node;
-            }
-        }, expression);
+                variableDefinitions);
     }
 }

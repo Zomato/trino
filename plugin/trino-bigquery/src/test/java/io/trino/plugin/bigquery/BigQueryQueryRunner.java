@@ -26,12 +26,16 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import io.airlift.log.Level;
 import io.airlift.log.Logger;
 import io.airlift.log.Logging;
-import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.testing.DistributedQueryRunner;
+import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
+import io.trino.tpch.TpchTable;
+import org.intellij.lang.annotations.Language;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -45,53 +49,90 @@ import java.util.Map;
 import static com.google.cloud.bigquery.BigQuery.DatasetDeleteOption.deleteContents;
 import static com.google.cloud.bigquery.BigQuery.DatasetListOption.labelFilter;
 import static io.airlift.testing.Closeables.closeAllSuppress;
+import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.testing.QueryAssertions.copyTpchTables;
+import static io.trino.testing.TestingProperties.requiredNonEmptySystemProperty;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public final class BigQueryQueryRunner
 {
-    private static final String BIGQUERY_CREDENTIALS_KEY = requireNonNull(System.getProperty("bigquery.credentials-key"), "bigquery.credentials-key is not set");
+    private static final String BIGQUERY_CREDENTIALS_KEY = requiredNonEmptySystemProperty("bigquery.credentials-key");
     public static final String TPCH_SCHEMA = "tpch";
     public static final String TEST_SCHEMA = "test";
 
-    private BigQueryQueryRunner() {}
-
-    public static DistributedQueryRunner createQueryRunner(Map<String, String> extraProperties, Map<String, String> connectorProperties)
-            throws Exception
-    {
-        DistributedQueryRunner queryRunner = null;
-        try {
-            queryRunner = DistributedQueryRunner.builder(createSession())
-                    .setExtraProperties(extraProperties)
-                    .build();
-
-            queryRunner.installPlugin(new TpchPlugin());
-            queryRunner.createCatalog("tpch", "tpch");
-
-            connectorProperties = new HashMap<>(ImmutableMap.copyOf(connectorProperties));
-            connectorProperties.putIfAbsent("bigquery.views-enabled", "true");
-
-            queryRunner.installPlugin(new BigQueryPlugin());
-            queryRunner.createCatalog(
-                    "bigquery",
-                    "bigquery",
-                    connectorProperties);
-
-            return queryRunner;
-        }
-        catch (Throwable e) {
-            closeAllSuppress(e, queryRunner);
-            throw e;
-        }
+    static {
+        Logging logging = Logging.initialize();
+        logging.setLevel("com.google.cloud.bigquery.storage", Level.OFF);
     }
 
-    public static Session createSession()
+    private BigQueryQueryRunner() {}
+
+    public static Builder builder()
     {
-        return testSessionBuilder()
-                .setCatalog("bigquery")
-                .setSchema(TPCH_SCHEMA)
-                .build();
+        return new Builder();
+    }
+
+    public static final class Builder
+            extends DistributedQueryRunner.Builder<Builder>
+    {
+        private Map<String, String> connectorProperties = ImmutableMap.of();
+        private List<TpchTable<?>> initialTables = ImmutableList.of();
+
+        private Builder()
+        {
+            super(testSessionBuilder()
+                    .setCatalog("bigquery")
+                    .setSchema(TPCH_SCHEMA)
+                    .build());
+        }
+
+        @CanIgnoreReturnValue
+        public Builder setConnectorProperties(Map<String, String> connectorProperties)
+        {
+            this.connectorProperties = connectorProperties;
+            return this;
+        }
+
+        @CanIgnoreReturnValue
+        public Builder setInitialTables(Iterable<TpchTable<?>> initialTables)
+        {
+            this.initialTables = ImmutableList.copyOf(requireNonNull(initialTables, "initialTables is null"));
+            return this;
+        }
+
+        @Override
+        public DistributedQueryRunner build()
+                throws Exception
+        {
+            DistributedQueryRunner queryRunner = super.build();
+            try {
+                queryRunner.installPlugin(new TpchPlugin());
+                queryRunner.createCatalog("tpch", "tpch");
+
+                // note: additional copy via ImmutableList so that if fails on nulls
+                Map<String, String> connectorProperties = new HashMap<>(ImmutableMap.copyOf(this.connectorProperties));
+                connectorProperties.putIfAbsent("bigquery.views-enabled", "true");
+                connectorProperties.putIfAbsent("bigquery.view-expire-duration", "30m");
+                connectorProperties.putIfAbsent("bigquery.rpc-retries", "10");
+                connectorProperties.putIfAbsent("bigquery.rpc-retry-delay", "200ms");
+                connectorProperties.putIfAbsent("bigquery.rpc-retry-delay-multiplier", "1.5");
+                connectorProperties.putIfAbsent("bigquery.rpc-timeout", "30s");
+
+                queryRunner.installPlugin(new BigQueryPlugin());
+                queryRunner.createCatalog("bigquery", "bigquery", connectorProperties);
+
+                queryRunner.execute("CREATE SCHEMA IF NOT EXISTS " + TPCH_SCHEMA);
+                queryRunner.execute("CREATE SCHEMA IF NOT EXISTS " + TEST_SCHEMA);
+                copyTpchTables(queryRunner, "tpch", TINY_SCHEMA_NAME, initialTables);
+                return queryRunner;
+            }
+            catch (Throwable e) {
+                closeAllSuppress(e, queryRunner);
+                throw e;
+            }
+        }
     }
 
     public static class BigQuerySqlExecutor
@@ -107,12 +148,12 @@ public final class BigQueryQueryRunner
         }
 
         @Override
-        public void execute(String sql)
+        public void execute(@Language("SQL") String sql)
         {
             executeQuery(sql);
         }
 
-        public TableResult executeQuery(String sql)
+        public TableResult executeQuery(@Language("SQL") String sql)
         {
             try {
                 return bigQuery.query(QueryJobConfiguration.of(sql));
@@ -157,6 +198,11 @@ public final class BigQueryQueryRunner
             return tableNames.build();
         }
 
+        public BigQuery getBigQuery()
+        {
+            return bigQuery;
+        }
+
         private static BigQuery createBigQueryClient()
         {
             try {
@@ -175,9 +221,10 @@ public final class BigQueryQueryRunner
     public static void main(String[] args)
             throws Exception
     {
-        Logging.initialize();
-        DistributedQueryRunner queryRunner = createQueryRunner(ImmutableMap.of("http-server.http.port", "8080"), ImmutableMap.of());
-        Thread.sleep(10);
+        QueryRunner queryRunner = BigQueryQueryRunner.builder()
+                .setCoordinatorProperties(Map.of("http-server.http.port", "8080"))
+                .setInitialTables(TpchTable.getTables())
+                .build();
         Logger log = Logger.get(BigQueryQueryRunner.class);
         log.info("======== SERVER STARTED ========");
         log.info("\n====\n%s\n====", queryRunner.getCoordinator().getBaseUrl());

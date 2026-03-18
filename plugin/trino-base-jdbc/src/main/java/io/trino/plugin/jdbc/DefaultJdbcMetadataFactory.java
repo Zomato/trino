@@ -13,9 +13,10 @@
  */
 package io.trino.plugin.jdbc;
 
+import com.google.common.base.Ticker;
+import com.google.common.collect.ImmutableSet;
+import com.google.inject.Inject;
 import io.airlift.units.Duration;
-
-import javax.inject.Inject;
 
 import java.util.Set;
 
@@ -26,14 +27,18 @@ public class DefaultJdbcMetadataFactory
         implements JdbcMetadataFactory
 {
     private final JdbcClient jdbcClient;
-    private final boolean allowDropTable;
+    private final TimestampTimeZoneDomain timestampTimeZoneDomain;
+    private final Set<JdbcQueryEventListener> jdbcQueryEventListeners;
 
     @Inject
-    public DefaultJdbcMetadataFactory(JdbcClient jdbcClient, JdbcMetadataConfig config)
+    public DefaultJdbcMetadataFactory(
+            JdbcClient jdbcClient,
+            TimestampTimeZoneDomain timestampTimeZoneDomain,
+            Set<JdbcQueryEventListener> jdbcQueryEventListeners)
     {
         this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
-        requireNonNull(config, "config is null");
-        this.allowDropTable = config.isAllowDropTable();
+        this.timestampTimeZoneDomain = requireNonNull(timestampTimeZoneDomain, "timestampTimeZoneDomain is null");
+        this.jdbcQueryEventListeners = ImmutableSet.copyOf(requireNonNull(jdbcQueryEventListeners, "queryEventListeners is null"));
     }
 
     @Override
@@ -42,17 +47,24 @@ public class DefaultJdbcMetadataFactory
         // Session stays the same per transaction, therefore session properties don't need to
         // be a part of cache keys in CachingJdbcClient.
         return create(new CachingJdbcClient(
-                        jdbcClient,
-                        Set.of(),
-                        new SingletonIdentityCacheMapping(),
-                        new Duration(1, DAYS),
-                        true,
-                        Integer.MAX_VALUE),
-                allowDropTable);
+                Ticker.systemTicker(),
+                jdbcClient,
+                Set.of(),
+                new SingletonIdentityCacheMapping(),
+                new Duration(1, DAYS),
+                new Duration(1, DAYS),
+                new Duration(1, DAYS),
+                new Duration(1, DAYS),
+                true,
+                Integer.MAX_VALUE));
     }
 
-    protected JdbcMetadata create(JdbcClient transactionCachingJdbcClient, boolean allowDropTable)
+    protected JdbcMetadata create(JdbcClient transactionCachingJdbcClient)
     {
-        return new DefaultJdbcMetadata(transactionCachingJdbcClient, allowDropTable);
+        return new DefaultJdbcMetadata(
+                transactionCachingJdbcClient,
+                timestampTimeZoneDomain,
+                true,
+                jdbcQueryEventListeners);
     }
 }

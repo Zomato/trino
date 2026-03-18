@@ -13,7 +13,7 @@
  */
 package io.trino.plugin.cassandra;
 
-import com.datastax.driver.core.VersionNumber;
+import com.datastax.oss.driver.api.core.Version;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -33,26 +33,28 @@ import static java.util.stream.Collectors.joining;
 
 public class CassandraClusteringPredicatesExtractor
 {
+    private final CassandraTypeManager cassandraTypeManager;
     private final ClusteringPushDownResult clusteringPushDownResult;
     private final TupleDomain<ColumnHandle> predicates;
 
-    public CassandraClusteringPredicatesExtractor(List<CassandraColumnHandle> clusteringColumns, TupleDomain<ColumnHandle> predicates, VersionNumber cassandraVersion)
+    public CassandraClusteringPredicatesExtractor(CassandraTypeManager cassandraTypeManager, List<CassandraColumnHandle> clusteringColumns, TupleDomain<ColumnHandle> predicates, Version cassandraVersion)
     {
+        this.cassandraTypeManager = requireNonNull(cassandraTypeManager, "cassandraTypeManager is null");
         this.predicates = requireNonNull(predicates, "predicates is null");
         this.clusteringPushDownResult = getClusteringKeysSet(clusteringColumns, predicates, requireNonNull(cassandraVersion, "cassandraVersion is null"));
     }
 
     public String getClusteringKeyPredicates()
     {
-        return clusteringPushDownResult.getDomainQuery();
+        return clusteringPushDownResult.domainQuery();
     }
 
     public TupleDomain<ColumnHandle> getUnenforcedConstraints()
     {
-        return predicates.filter(((columnHandle, domain) -> !clusteringPushDownResult.hasBeenFullyPushed(columnHandle)));
+        return predicates.filter((columnHandle, domain) -> !clusteringPushDownResult.hasBeenFullyPushed(columnHandle));
     }
 
-    private static ClusteringPushDownResult getClusteringKeysSet(List<CassandraColumnHandle> clusteringColumns, TupleDomain<ColumnHandle> predicates, VersionNumber cassandraVersion)
+    private ClusteringPushDownResult getClusteringKeysSet(List<CassandraColumnHandle> clusteringColumns, TupleDomain<ColumnHandle> predicates, Version cassandraVersion)
     {
         ImmutableSet.Builder<ColumnHandle> fullyPushedColumnPredicates = ImmutableSet.builder();
         ImmutableList.Builder<String> clusteringColumnSql = ImmutableList.builder();
@@ -82,7 +84,7 @@ public class CassandraClusteringPredicatesExtractor
                                     .map(range -> toCqlLiteral(columnHandle, range.getSingleValue()))
                                     .collect(joining(","));
                             fullyPushedColumnPredicates.add(columnHandle);
-                            return CassandraCqlUtils.validColumnName(columnHandle.getName()) + " IN (" + inValues + ")";
+                            return CassandraCqlUtils.validColumnName(columnHandle.name()) + " IN (" + inValues + ")";
                         }
                         return translateRangeIntoCql(columnHandle, ranges.getSpan());
                     }, discreteValues -> {
@@ -93,7 +95,7 @@ public class CassandraClusteringPredicatesExtractor
                             if (discreteValues.getValuesCount() == 1) {
                                 fullyPushedColumnPredicates.add(columnHandle);
                                 return format("%s = %s",
-                                        CassandraCqlUtils.validColumnName(columnHandle.getName()),
+                                        CassandraCqlUtils.validColumnName(columnHandle.name()),
                                         toCqlLiteral(columnHandle, getOnlyElement(discreteValues.getValues())));
                             }
                             if (isInExpressionNotAllowed(clusteringColumns, cassandraVersion, currentlyProcessedClusteringColumn)) {
@@ -101,10 +103,10 @@ public class CassandraClusteringPredicatesExtractor
                             }
 
                             String inValues = discreteValues.getValues().stream()
-                                    .map(columnHandle.getCassandraType()::toCqlLiteral)
+                                    .map(value -> cassandraTypeManager.toCqlLiteral(columnHandle.cassandraType(), value))
                                     .collect(joining(","));
                             fullyPushedColumnPredicates.add(columnHandle);
-                            return CassandraCqlUtils.validColumnName(columnHandle.getName()) + " IN (" + inValues + " )";
+                            return CassandraCqlUtils.validColumnName(columnHandle.name()) + " IN (" + inValues + " )";
                         }
                         return null;
                     }, allOrNone -> null);
@@ -127,20 +129,20 @@ public class CassandraClusteringPredicatesExtractor
     /**
      * IN restriction allowed only on last clustering column for Cassandra version <= 2.2.0
      */
-    private static boolean isInExpressionNotAllowed(List<CassandraColumnHandle> clusteringColumns, VersionNumber cassandraVersion, int currentlyProcessedClusteringColumn)
+    private static boolean isInExpressionNotAllowed(List<CassandraColumnHandle> clusteringColumns, Version cassandraVersion, int currentlyProcessedClusteringColumn)
     {
-        return cassandraVersion.compareTo(VersionNumber.parse("2.2.0")) < 0 && currentlyProcessedClusteringColumn != (clusteringColumns.size() - 1);
+        return cassandraVersion.compareTo(Version.parse("2.2.0")) < 0 && currentlyProcessedClusteringColumn != (clusteringColumns.size() - 1);
     }
 
-    private static String toCqlLiteral(CassandraColumnHandle columnHandle, Object value)
+    private String toCqlLiteral(CassandraColumnHandle columnHandle, Object value)
     {
-        return columnHandle.getCassandraType().toCqlLiteral(value);
+        return cassandraTypeManager.toCqlLiteral(columnHandle.cassandraType(), value);
     }
 
-    private static String translateRangeIntoCql(CassandraColumnHandle columnHandle, Range range)
+    private String translateRangeIntoCql(CassandraColumnHandle columnHandle, Range range)
     {
-        if (columnHandle.getCassandraType().getKind() == CassandraType.Kind.TUPLE) {
-            // Building CQL literals for TUPLE type is not supported
+        if (columnHandle.cassandraType().kind() == CassandraType.Kind.TUPLE || columnHandle.cassandraType().kind() == CassandraType.Kind.UDT) {
+            // Building CQL literals for TUPLE and UDT type is not supported
             return null;
         }
 
@@ -149,7 +151,7 @@ public class CassandraClusteringPredicatesExtractor
         }
         if (range.isSingleValue()) {
             return format("%s = %s",
-                    CassandraCqlUtils.validColumnName(columnHandle.getName()),
+                    CassandraCqlUtils.validColumnName(columnHandle.name()),
                     toCqlLiteral(columnHandle, range.getSingleValue()));
         }
 
@@ -159,7 +161,7 @@ public class CassandraClusteringPredicatesExtractor
             String lowBound = toCqlLiteral(columnHandle, range.getLowBoundedValue());
             lowerBoundPredicate = format(
                     "%s %s %s",
-                    CassandraCqlUtils.validColumnName(columnHandle.getName()),
+                    CassandraCqlUtils.validColumnName(columnHandle.name()),
                     range.isLowInclusive() ? ">=" : ">",
                     lowBound);
         }
@@ -167,7 +169,7 @@ public class CassandraClusteringPredicatesExtractor
             String highBound = toCqlLiteral(columnHandle, range.getHighBoundedValue());
             upperBoundPredicate = format(
                     "%s %s %s",
-                    CassandraCqlUtils.validColumnName(columnHandle.getName()),
+                    CassandraCqlUtils.validColumnName(columnHandle.name()),
                     range.isHighInclusive() ? "<=" : "<",
                     highBound);
         }
@@ -180,25 +182,17 @@ public class CassandraClusteringPredicatesExtractor
         return upperBoundPredicate;
     }
 
-    private static class ClusteringPushDownResult
+    private record ClusteringPushDownResult(Set<ColumnHandle> fullyPushedColumnPredicates, String domainQuery)
     {
-        private final Set<ColumnHandle> fullyPushedColumnPredicates;
-        private final String domainQuery;
-
-        public ClusteringPushDownResult(Set<ColumnHandle> fullyPushedColumnPredicates, String domainQuery)
+        private ClusteringPushDownResult
         {
-            this.fullyPushedColumnPredicates = ImmutableSet.copyOf(requireNonNull(fullyPushedColumnPredicates, "fullyPushedColumnPredicates is null"));
-            this.domainQuery = requireNonNull(domainQuery);
+            fullyPushedColumnPredicates = ImmutableSet.copyOf(requireNonNull(fullyPushedColumnPredicates, "fullyPushedColumnPredicates is null"));
+            requireNonNull(domainQuery);
         }
 
         public boolean hasBeenFullyPushed(ColumnHandle column)
         {
             return fullyPushedColumnPredicates.contains(column);
-        }
-
-        public String getDomainQuery()
-        {
-            return domainQuery;
         }
     }
 }

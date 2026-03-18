@@ -18,6 +18,7 @@ import com.google.inject.Binder;
 import com.google.inject.Injector;
 import com.google.inject.Module;
 import com.google.inject.Provides;
+import com.google.inject.Singleton;
 import io.airlift.bootstrap.Bootstrap;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.http.server.HttpServerInfo;
@@ -27,37 +28,37 @@ import io.airlift.json.JsonModule;
 import io.airlift.node.testing.TestingNodeModule;
 import io.trino.spi.NodeManager;
 import io.trino.testing.TestingNodeManager;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
-
-import javax.inject.Singleton;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.io.IOException;
 import java.net.URI;
 import java.util.Map;
 import java.util.function.Supplier;
 
-import static com.google.common.io.Files.createTempDir;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static com.google.inject.util.Modules.override;
 import static io.airlift.jaxrs.JaxrsBinder.jaxrsBinder;
+import static java.nio.file.Files.createTempDirectory;
 
-@Test(singleThreaded = true)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Execution(ExecutionMode.SAME_THREAD)
 public class TestHttpBackupStore
         extends AbstractTestBackupStore<BackupStore>
 {
     private LifeCycleManager lifeCycleManager;
 
-    @BeforeMethod
+    @BeforeEach
     public void setup()
+            throws IOException
     {
-        temporary = createTempDir();
+        temporary = createTempDirectory(null);
 
-        Map<String, String> properties = ImmutableMap.<String, String>builder()
-                .put("backup.http.uri", "http://localhost:8080")
-                .build();
+        Map<String, String> properties = ImmutableMap.of("backup.http.uri", "http://localhost:8080");
 
         Bootstrap app = new Bootstrap(
                 new TestingNodeModule(),
@@ -79,11 +80,11 @@ public class TestHttpBackupStore
         store = injector.getInstance(BackupStore.class);
     }
 
-    @AfterMethod(alwaysRun = true)
+    @AfterEach
     public void teardown()
             throws IOException
     {
-        deleteRecursively(temporary.toPath(), ALLOW_INSECURE);
+        deleteRecursively(temporary, ALLOW_INSECURE);
         if (lifeCycleManager != null) {
             lifeCycleManager.stop();
         }

@@ -16,89 +16,162 @@ package io.trino.execution;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
-import io.trino.connector.CatalogName;
+import io.trino.client.NodeVersion;
+import io.trino.connector.CatalogServiceProvider;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.AbstractMockMetadata;
-import io.trino.metadata.Catalog;
-import io.trino.metadata.CatalogManager;
+import io.trino.metadata.ColumnPropertyManager;
+import io.trino.metadata.MaterializedViewDefinition;
 import io.trino.metadata.MaterializedViewPropertyManager;
 import io.trino.metadata.MetadataManager;
 import io.trino.metadata.QualifiedObjectName;
+import io.trino.metadata.QualifiedTablePrefix;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.metadata.TableMetadata;
-import io.trino.metadata.TablePropertyManager;
 import io.trino.metadata.TableSchema;
+import io.trino.metadata.ViewColumn;
+import io.trino.metadata.ViewDefinition;
 import io.trino.security.AccessControl;
 import io.trino.security.AllowAllAccessControl;
+import io.trino.spi.TrinoException;
+import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.connector.CatalogHandle;
+import io.trino.spi.connector.CatalogSchemaName;
+import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
-import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
 import io.trino.spi.connector.ConnectorTableMetadata;
-import io.trino.spi.connector.ConnectorViewDefinition;
+import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TestingColumnHandle;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.resourcegroups.ResourceGroupId;
+import io.trino.spi.security.Identity;
+import io.trino.spi.security.TrinoPrincipal;
+import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.Type;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.TestingConnectorTransactionHandle;
 import io.trino.sql.tree.QualifiedName;
+import io.trino.testing.QueryRunner;
+import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingMetadata.TestingTableHandle;
 import io.trino.transaction.TransactionManager;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.TestInstance;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verifyNotNull;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.metadata.MetadataManager.createTestMetadataManager;
+import static io.trino.spi.StandardErrorCode.ALREADY_EXISTS;
+import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
+import static io.trino.spi.connector.SaveMode.IGNORE;
+import static io.trino.spi.connector.SaveMode.REPLACE;
+import static io.trino.spi.session.PropertyMetadata.longProperty;
+import static io.trino.spi.session.PropertyMetadata.stringProperty;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.testing.TestingSession.createBogusTestingCatalog;
+import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
-import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
 import static java.util.Objects.requireNonNull;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
-@Test
+@TestInstance(PER_METHOD)
 public abstract class BaseDataDefinitionTaskTest
 {
-    protected static final String CATALOG_NAME = "catalog";
     public static final String SCHEMA = "schema";
+
+    protected static final String COLUMN_PROPERTY_NAME = "column_property";
+    protected static final Long COLUMN_PROPERTY_DEFAULT_VALUE = null;
+
+    protected static final String MATERIALIZED_VIEW_PROPERTY_1_NAME = "property1";
+    protected static final Long MATERIALIZED_VIEW_PROPERTY_1_DEFAULT_VALUE = null;
+
+    protected static final String MATERIALIZED_VIEW_PROPERTY_2_NAME = "property2";
+    protected static final String MATERIALIZED_VIEW_PROPERTY_2_DEFAULT_VALUE = "defaultProperty2Value";
+    protected static final Map<String, Object> MATERIALIZED_VIEW_PROPERTIES = ImmutableMap.of(MATERIALIZED_VIEW_PROPERTY_2_NAME, MATERIALIZED_VIEW_PROPERTY_2_DEFAULT_VALUE);
+
+    private QueryRunner queryRunner;
     protected Session testSession;
     protected MockMetadata metadata;
+    protected PlannerContext plannerContext;
+    protected ColumnPropertyManager columnPropertyManager;
+    protected MaterializedViewPropertyManager materializedViewPropertyManager;
     protected TransactionManager transactionManager;
     protected QueryStateMachine queryStateMachine;
 
-    @BeforeMethod
+    @BeforeEach
     public void setUp()
     {
-        CatalogManager catalogManager = new CatalogManager();
-        transactionManager = createTestTransactionManager(catalogManager);
-        TablePropertyManager tablePropertyManager = new TablePropertyManager();
-        MaterializedViewPropertyManager materializedViewPropertyManager = new MaterializedViewPropertyManager();
-        Catalog testCatalog = createBogusTestingCatalog(CATALOG_NAME);
-        catalogManager.registerCatalog(testCatalog);
         testSession = testSessionBuilder()
-                .setTransactionId(transactionManager.beginTransaction(false))
+                .setCatalog(TEST_CATALOG_NAME)
                 .build();
-        metadata = new MockMetadata(
-                tablePropertyManager,
-                materializedViewPropertyManager,
-                testCatalog.getConnectorCatalogName());
+        queryRunner = new StandaloneQueryRunner(testSession);
+        transactionManager = queryRunner.getTransactionManager();
+        queryRunner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.create("initial")));
+        queryRunner.createCatalog(TEST_CATALOG_NAME, "initial", ImmutableMap.of());
+
+        metadata = new MockMetadata(TEST_CATALOG_NAME);
+        plannerContext = plannerContextBuilder().withMetadata(metadata).build();
+        Map<String, PropertyMetadata<?>> columnProperties = ImmutableMap.of(
+                COLUMN_PROPERTY_NAME, longProperty(COLUMN_PROPERTY_NAME, "column_property 1", COLUMN_PROPERTY_DEFAULT_VALUE, false));
+        columnPropertyManager = new ColumnPropertyManager(CatalogServiceProvider.singleton(TEST_CATALOG_HANDLE, columnProperties));
+        Map<String, PropertyMetadata<?>> properties = ImmutableMap.of(
+                MATERIALIZED_VIEW_PROPERTY_1_NAME, longProperty(MATERIALIZED_VIEW_PROPERTY_1_NAME, "property 1", MATERIALIZED_VIEW_PROPERTY_1_DEFAULT_VALUE, false),
+                MATERIALIZED_VIEW_PROPERTY_2_NAME, stringProperty(MATERIALIZED_VIEW_PROPERTY_2_NAME, "property 2", MATERIALIZED_VIEW_PROPERTY_2_DEFAULT_VALUE, false));
+        materializedViewPropertyManager = new MaterializedViewPropertyManager(CatalogServiceProvider.singleton(TEST_CATALOG_HANDLE, properties));
         queryStateMachine = stateMachine(transactionManager, createTestMetadataManager(), new AllowAllAccessControl(), testSession);
+    }
+
+    @AfterEach
+    public void tearDown()
+    {
+        if (queryRunner != null) {
+            queryRunner.close();
+            queryRunner = null;
+        }
+        testSession = null;
+        metadata = null;
+        plannerContext = null;
+        materializedViewPropertyManager = null;
+        transactionManager = null;
+        queryStateMachine = null;
     }
 
     protected static QualifiedObjectName qualifiedObjectName(String objectName)
     {
-        return new QualifiedObjectName(CATALOG_NAME, SCHEMA, objectName);
+        return new QualifiedObjectName(TEST_CATALOG_NAME, SCHEMA, objectName);
     }
 
     protected static QualifiedName qualifiedName(String name)
     {
-        return QualifiedName.of(CATALOG_NAME, SCHEMA, name);
+        return QualifiedName.of(TEST_CATALOG_NAME, SCHEMA, name);
+    }
+
+    protected static QualifiedName qualifiedColumnName(String tableName, String columnName)
+    {
+        return QualifiedName.of(TEST_CATALOG_NAME, SCHEMA, tableName, columnName);
     }
 
     protected static QualifiedObjectName asQualifiedObjectName(QualifiedName viewName)
@@ -108,27 +181,26 @@ public abstract class BaseDataDefinitionTaskTest
 
     protected static QualifiedName asQualifiedName(QualifiedObjectName qualifiedObjectName)
     {
-        return QualifiedName.of(qualifiedObjectName.getCatalogName(), qualifiedObjectName.getSchemaName(), qualifiedObjectName.getObjectName());
+        return QualifiedName.of(qualifiedObjectName.catalogName(), qualifiedObjectName.schemaName(), qualifiedObjectName.objectName());
     }
 
-    protected ConnectorMaterializedViewDefinition someMaterializedView()
+    protected MaterializedViewDefinition someMaterializedView()
     {
-        return someMaterializedView("select * from some_table", ImmutableList.of(new ConnectorMaterializedViewDefinition.Column("test", BIGINT.getTypeId())));
+        return someMaterializedView("select * from some_table", ImmutableList.of(new ViewColumn("test", BIGINT.getTypeId(), Optional.empty())));
     }
 
-    protected ConnectorMaterializedViewDefinition someMaterializedView(
-            String sql,
-            List<ConnectorMaterializedViewDefinition.Column> columns)
+    protected MaterializedViewDefinition someMaterializedView(String sql, List<ViewColumn> columns)
     {
-        return new ConnectorMaterializedViewDefinition(
+        return new MaterializedViewDefinition(
                 sql,
-                Optional.empty(),
                 Optional.empty(),
                 Optional.empty(),
                 columns,
                 Optional.empty(),
-                "owner",
-                ImmutableMap.of());
+                Optional.empty(),
+                Identity.ofUser("owner"),
+                ImmutableList.of(),
+                Optional.empty());
     }
 
     protected static ConnectorTableMetadata someTable(QualifiedObjectName tableName)
@@ -136,26 +208,27 @@ public abstract class BaseDataDefinitionTaskTest
         return new ConnectorTableMetadata(tableName.asSchemaTableName(), ImmutableList.of(new ColumnMetadata("test", BIGINT)));
     }
 
-    protected static ConnectorViewDefinition someView()
+    protected static ViewDefinition someView()
     {
-        return viewDefinition("SELECT 1", ImmutableList.of(new ConnectorViewDefinition.ViewColumn("test", BIGINT.getTypeId())));
+        return viewDefinition("SELECT 1", ImmutableList.of(new ViewColumn("test", BIGINT.getTypeId(), Optional.empty())));
     }
 
-    protected static ConnectorViewDefinition viewDefinition(String sql, ImmutableList<ConnectorViewDefinition.ViewColumn> columns)
+    protected static ViewDefinition viewDefinition(String sql, ImmutableList<ViewColumn> columns)
     {
-        return new ConnectorViewDefinition(
+        return new ViewDefinition(
                 sql,
                 Optional.empty(),
                 Optional.empty(),
                 columns,
                 Optional.empty(),
                 Optional.empty(),
-                true);
+                ImmutableList.of());
     }
 
     private static QueryStateMachine stateMachine(TransactionManager transactionManager, MetadataManager metadata, AccessControl accessControl, Session session)
     {
         return QueryStateMachine.begin(
+                Optional.empty(),
                 "test",
                 Optional.empty(),
                 session,
@@ -167,54 +240,94 @@ public abstract class BaseDataDefinitionTaskTest
                 directExecutor(),
                 metadata,
                 WarningCollector.NOOP,
-                Optional.empty());
+                createPlanOptimizersStatsCollector(),
+                Optional.empty(),
+                true,
+                new NodeVersion("test"));
     }
 
     protected static class MockMetadata
             extends AbstractMockMetadata
     {
-        private final TablePropertyManager tablePropertyManager;
-        private final MaterializedViewPropertyManager materializedViewPropertyManager;
-        private final CatalogName catalogHandle;
+        private final MetadataManager delegate;
+        private final String catalogName;
+        private final List<CatalogSchemaName> schemas = new CopyOnWriteArrayList<>();
+        private final AtomicBoolean failCreateSchema = new AtomicBoolean();
         private final Map<SchemaTableName, ConnectorTableMetadata> tables = new ConcurrentHashMap<>();
-        private final Map<SchemaTableName, ConnectorViewDefinition> views = new ConcurrentHashMap<>();
-        private final Map<SchemaTableName, ConnectorMaterializedViewDefinition> materializedViews = new ConcurrentHashMap<>();
+        private final Map<SchemaTableName, ViewDefinition> views = new ConcurrentHashMap<>();
+        private final Map<SchemaTableName, MaterializedViewDefinition> materializedViews = new ConcurrentHashMap<>();
+        private final Map<SchemaTableName, Map<String, Object>> materializedViewProperties = new ConcurrentHashMap<>();
 
-        public MockMetadata(
-                TablePropertyManager tablePropertyManager,
-                MaterializedViewPropertyManager materializedViewPropertyManager,
-                CatalogName catalogHandle)
+        public MockMetadata(String catalogName)
         {
-            this.tablePropertyManager = requireNonNull(tablePropertyManager, "tablePropertyManager is null");
-            this.materializedViewPropertyManager = requireNonNull(materializedViewPropertyManager, "materializedViewPropertyManager is null");
-            this.catalogHandle = requireNonNull(catalogHandle, "catalogHandle is null");
+            delegate = createTestMetadataManager();
+            this.catalogName = requireNonNull(catalogName, "catalogName is null");
         }
 
         @Override
-        public TablePropertyManager getTablePropertyManager()
+        public Optional<CatalogHandle> getCatalogHandle(Session session, String catalogName)
         {
-            return tablePropertyManager;
-        }
-
-        @Override
-        public MaterializedViewPropertyManager getMaterializedViewPropertyManager()
-        {
-            return materializedViewPropertyManager;
-        }
-
-        @Override
-        public Optional<CatalogName> getCatalogHandle(Session session, String catalogName)
-        {
-            if (catalogHandle.getCatalogName().equals(catalogName)) {
-                return Optional.of(catalogHandle);
+            if (this.catalogName.equals(catalogName)) {
+                return Optional.of(TEST_CATALOG_HANDLE);
             }
             return Optional.empty();
+        }
+
+        public void failCreateSchema()
+        {
+            failCreateSchema.set(true);
+        }
+
+        @Override
+        public boolean schemaExists(Session session, CatalogSchemaName schema)
+        {
+            return schemas.contains(schema);
+        }
+
+        @Override
+        public void createSchema(Session session, CatalogSchemaName schema, Map<String, Object> properties, TrinoPrincipal principal)
+        {
+            if (failCreateSchema.get()) {
+                throw new TrinoException(DIVISION_BY_ZERO, "TEST create schema fail: " + schema);
+            }
+            if (schemas.contains(schema)) {
+                throw new TrinoException(ALREADY_EXISTS, "Schema already exists");
+            }
+            schemas.add(schema);
+        }
+
+        @Override
+        public void dropSchema(Session session, CatalogSchemaName schema, boolean cascade)
+        {
+            if (cascade) {
+                tables.keySet().stream()
+                        .filter(table -> schema.getSchemaName().equals(table.getSchemaName()))
+                        .forEach(tables::remove);
+                views.keySet().stream()
+                        .filter(view -> schema.getSchemaName().equals(view.getSchemaName()))
+                        .forEach(tables::remove);
+                materializedViews.keySet().stream()
+                        .filter(materializedView -> schema.getSchemaName().equals(materializedView.getSchemaName()))
+                        .forEach(tables::remove);
+            }
+            schemas.remove(schema);
+        }
+
+        @Override
+        public List<QualifiedObjectName> listTables(Session session, QualifiedTablePrefix prefix)
+        {
+            List<QualifiedObjectName> tables = ImmutableList.<QualifiedObjectName>builder()
+                    .addAll(this.tables.keySet().stream().map(table -> new QualifiedObjectName(catalogName, table.getSchemaName(), table.getTableName())).collect(toImmutableList()))
+                    .addAll(this.views.keySet().stream().map(view -> new QualifiedObjectName(catalogName, view.getSchemaName(), view.getTableName())).collect(toImmutableList()))
+                    .addAll(this.materializedViews.keySet().stream().map(mv -> new QualifiedObjectName(catalogName, mv.getSchemaName(), mv.getTableName())).collect(toImmutableList()))
+                    .build();
+            return tables.stream().filter(prefix::matches).collect(toImmutableList());
         }
 
         @Override
         public TableSchema getTableSchema(Session session, TableHandle tableHandle)
         {
-            return new TableSchema(tableHandle.getCatalogName(), getTableMetadata(tableHandle).getTableSchema());
+            return new TableSchema(new CatalogName(TEST_CATALOG_NAME), getTableMetadata(tableHandle).getTableSchema());
         }
 
         @Override
@@ -222,37 +335,112 @@ public abstract class BaseDataDefinitionTaskTest
         {
             return Optional.ofNullable(tables.get(tableName.asSchemaTableName()))
                     .map(tableMetadata -> new TableHandle(
-                            new CatalogName(CATALOG_NAME),
+                            TEST_CATALOG_HANDLE,
                             new TestingTableHandle(tableName.asSchemaTableName()),
-                            TestingConnectorTransactionHandle.INSTANCE,
-                            Optional.empty()));
+                            TestingConnectorTransactionHandle.INSTANCE));
         }
 
         @Override
         public TableMetadata getTableMetadata(Session session, TableHandle tableHandle)
         {
-            return new TableMetadata(new CatalogName("catalog"), getTableMetadata(tableHandle));
+            return new TableMetadata(new CatalogName(TEST_CATALOG_NAME), getTableMetadata(tableHandle));
         }
 
         @Override
-        public void createTable(Session session, String catalogName, ConnectorTableMetadata tableMetadata, boolean ignoreExisting)
+        public void createTable(Session session, String catalogName, ConnectorTableMetadata tableMetadata, SaveMode saveMode)
         {
-            checkArgument(ignoreExisting || !tables.containsKey(tableMetadata.getTable()));
+            checkArgument(saveMode == REPLACE || saveMode == IGNORE || !tables.containsKey(tableMetadata.getTable()));
             tables.put(tableMetadata.getTable(), tableMetadata);
         }
 
         @Override
-        public void dropTable(Session session, TableHandle tableHandle)
+        public void dropTable(Session session, TableHandle tableHandle, CatalogSchemaTableName tableName)
         {
-            tables.remove(getTableName(tableHandle));
+            tables.remove(tableName.getSchemaTableName());
         }
 
         @Override
-        public void renameTable(Session session, TableHandle tableHandle, QualifiedObjectName newTableName)
+        public void renameTable(Session session, TableHandle tableHandle, CatalogSchemaTableName currentTableName, QualifiedObjectName newTableName)
         {
-            SchemaTableName oldTableName = getTableName(tableHandle);
+            SchemaTableName oldTableName = currentTableName.getSchemaTableName();
             tables.put(newTableName.asSchemaTableName(), verifyNotNull(tables.get(oldTableName), "Table not found %s", oldTableName));
             tables.remove(oldTableName);
+        }
+
+        @Override
+        public Optional<Type> getSupportedType(Session session, CatalogHandle catalogHandle, Map<String, Object> tableProperties, Type type)
+        {
+            return Optional.empty();
+        }
+
+        @Override
+        public void addColumn(Session session, TableHandle tableHandle, CatalogSchemaTableName table, ColumnMetadata column)
+        {
+            SchemaTableName tableName = table.getSchemaTableName();
+            ConnectorTableMetadata metadata = tables.get(tableName);
+
+            ImmutableList.Builder<ColumnMetadata> columns = ImmutableList.builderWithExpectedSize(metadata.getColumns().size() + 1);
+            columns.addAll(metadata.getColumns());
+            columns.add(column);
+            tables.put(tableName, new ConnectorTableMetadata(tableName, columns.build()));
+        }
+
+        @Override
+        public void dropColumn(Session session, TableHandle tableHandle, CatalogSchemaTableName table, ColumnHandle columnHandle)
+        {
+            SchemaTableName tableName = table.getSchemaTableName();
+            ConnectorTableMetadata metadata = tables.get(tableName);
+            String columnName = ((TestingColumnHandle) columnHandle).getName();
+
+            List<ColumnMetadata> columns = metadata.getColumns().stream()
+                    .filter(column -> !column.getName().equals(columnName))
+                    .collect(toImmutableList());
+            tables.put(tableName, new ConnectorTableMetadata(tableName, columns));
+        }
+
+        @Override
+        public void renameColumn(Session session, TableHandle tableHandle, CatalogSchemaTableName table, ColumnHandle source, String target)
+        {
+            SchemaTableName tableName = table.getSchemaTableName();
+            ConnectorTableMetadata metadata = tables.get(tableName);
+            String columnName = ((TestingColumnHandle) source).getName();
+
+            List<ColumnMetadata> columns = metadata.getColumns().stream()
+                    .map(column -> column.getName().equals(columnName) ? ColumnMetadata.builderFrom(column).setName(target).build() : column)
+                    .collect(toImmutableList());
+            tables.put(tableName, new ConnectorTableMetadata(tableName, columns));
+        }
+
+        @Override
+        public void setColumnType(Session session, TableHandle tableHandle, ColumnHandle columnHandle, Type type)
+        {
+            SchemaTableName tableName = getTableName(tableHandle);
+            ConnectorTableMetadata metadata = tables.get(tableName);
+
+            ImmutableList.Builder<ColumnMetadata> columns = ImmutableList.builderWithExpectedSize(metadata.getColumns().size());
+            for (ColumnMetadata column : metadata.getColumns()) {
+                if (column.getName().equals(((TestingColumnHandle) columnHandle).getName())) {
+                    columns.add(new ColumnMetadata(column.getName(), type));
+                }
+                else {
+                    columns.add(column);
+                }
+            }
+
+            tables.put(tableName, new ConnectorTableMetadata(tableName, columns.build()));
+        }
+
+        @Override
+        public void dropNotNullConstraint(Session session, TableHandle tableHandle, ColumnHandle columnHandle)
+        {
+            SchemaTableName tableName = getTableName(tableHandle);
+            ConnectorTableMetadata metadata = tables.get(tableName);
+            String columnName = ((TestingColumnHandle) columnHandle).getName();
+
+            List<ColumnMetadata> columns = metadata.getColumns().stream()
+                    .map(column -> column.getName().equals(columnName) ? ColumnMetadata.builderFrom(column).setNullable(true).build() : column)
+                    .collect(toImmutableList());
+            tables.put(tableName, new ConnectorTableMetadata(tableName, columns));
         }
 
         private ConnectorTableMetadata getTableMetadata(TableHandle tableHandle)
@@ -262,7 +450,7 @@ public abstract class BaseDataDefinitionTaskTest
 
         private SchemaTableName getTableName(TableHandle tableHandle)
         {
-            return ((TestingTableHandle) tableHandle.getConnectorHandle()).getTableName();
+            return ((TestingTableHandle) tableHandle.connectorHandle()).getTableName();
         }
 
         @Override
@@ -275,16 +463,76 @@ public abstract class BaseDataDefinitionTaskTest
         }
 
         @Override
-        public Optional<ConnectorMaterializedViewDefinition> getMaterializedView(Session session, QualifiedObjectName viewName)
+        public ColumnMetadata getColumnMetadata(Session session, TableHandle tableHandle, ColumnHandle columnHandle)
+        {
+            String columnName = ((TestingColumnHandle) columnHandle).getName();
+            return getTableMetadata(tableHandle).getColumns().stream()
+                    .filter(column -> column.getName().equals(columnName))
+                    .collect(onlyElement());
+        }
+
+        @Override
+        public Optional<MaterializedViewDefinition> getMaterializedView(Session session, QualifiedObjectName viewName)
         {
             return Optional.ofNullable(materializedViews.get(viewName.asSchemaTableName()));
         }
 
         @Override
-        public void createMaterializedView(Session session, QualifiedObjectName viewName, ConnectorMaterializedViewDefinition definition, boolean replace, boolean ignoreExisting)
+        public Map<String, Object> getMaterializedViewProperties(Session session, QualifiedObjectName viewName, MaterializedViewDefinition materializedViewDefinition)
+        {
+            return materializedViewProperties.get(viewName.asSchemaTableName());
+        }
+
+        @Override
+        public void createMaterializedView(
+                Session session,
+                QualifiedObjectName viewName,
+                MaterializedViewDefinition definition,
+                Map<String, Object> properties,
+                boolean replace,
+                boolean ignoreExisting)
         {
             checkArgument(ignoreExisting || !materializedViews.containsKey(viewName.asSchemaTableName()));
             materializedViews.put(viewName.asSchemaTableName(), definition);
+            materializedViewProperties.put(viewName.asSchemaTableName(), properties);
+        }
+
+        @Override
+        public synchronized void setMaterializedViewProperties(
+                Session session,
+                QualifiedObjectName viewName,
+                Map<String, Optional<Object>> properties)
+        {
+            Map<String, Object> newProperties = new HashMap<>(materializedViewProperties.getOrDefault(viewName.asSchemaTableName(), ImmutableMap.of()));
+            for (Entry<String, Optional<Object>> entry : properties.entrySet()) {
+                if (entry.getValue().isPresent()) {
+                    newProperties.put(entry.getKey(), entry.getValue().orElseThrow());
+                }
+                else {
+                    newProperties.remove(entry.getKey());
+                }
+            }
+            materializedViewProperties.put(viewName.asSchemaTableName(), newProperties);
+        }
+
+        @Override
+        public void setMaterializedViewColumnComment(Session session, QualifiedObjectName viewName, String columnName, Optional<String> comment)
+        {
+            MaterializedViewDefinition view = materializedViews.get(viewName.asSchemaTableName());
+            materializedViews.put(
+                    viewName.asSchemaTableName(),
+                    new MaterializedViewDefinition(
+                            view.getOriginalSql(),
+                            view.getCatalog(),
+                            view.getSchema(),
+                            view.getColumns().stream()
+                                    .map(currentViewColumn -> columnName.equals(currentViewColumn.name()) ? new ViewColumn(currentViewColumn.name(), currentViewColumn.type(), comment) : currentViewColumn)
+                                    .collect(toImmutableList()),
+                            view.getGracePeriod(),
+                            view.getComment(),
+                            view.getRunAsIdentity().get(),
+                            view.getPath(),
+                            view.getStorageTable()));
         }
 
         @Override
@@ -294,13 +542,19 @@ public abstract class BaseDataDefinitionTaskTest
         }
 
         @Override
-        public Optional<ConnectorViewDefinition> getView(Session session, QualifiedObjectName viewName)
+        public Optional<ViewDefinition> getView(Session session, QualifiedObjectName viewName)
         {
             return Optional.ofNullable(views.get(viewName.asSchemaTableName()));
         }
 
         @Override
-        public void createView(Session session, QualifiedObjectName viewName, ConnectorViewDefinition definition, boolean replace)
+        public boolean isView(Session session, QualifiedObjectName viewName)
+        {
+            return getView(session, viewName).isPresent();
+        }
+
+        @Override
+        public void createView(Session session, QualifiedObjectName viewName, ViewDefinition definition, Map<String, Object> viewProperties, boolean replace)
         {
             checkArgument(replace || !views.containsKey(viewName.asSchemaTableName()));
             views.put(viewName.asSchemaTableName(), definition);
@@ -321,11 +575,85 @@ public abstract class BaseDataDefinitionTaskTest
         }
 
         @Override
+        public void setTableComment(Session session, TableHandle tableHandle, Optional<String> comment)
+        {
+            ConnectorTableMetadata tableMetadata = getTableMetadata(tableHandle);
+            ConnectorTableMetadata newTableMetadata = new ConnectorTableMetadata(
+                    tableMetadata.getTable(),
+                    tableMetadata.getColumns(),
+                    tableMetadata.getProperties(),
+                    comment);
+            tables.put(tableMetadata.getTable(), newTableMetadata);
+        }
+
+        @Override
+        public void setViewComment(Session session, QualifiedObjectName viewName, Optional<String> comment)
+        {
+            ViewDefinition view = views.get(viewName.asSchemaTableName());
+            views.put(
+                    viewName.asSchemaTableName(),
+                    new ViewDefinition(
+                            view.getOriginalSql(),
+                            view.getCatalog(),
+                            view.getSchema(),
+                            view.getColumns(),
+                            comment,
+                            view.getRunAsIdentity(),
+                            view.getPath()));
+        }
+
+        @Override
+        public void setColumnComment(Session session, TableHandle tableHandle, ColumnHandle column, Optional<String> comment)
+        {
+            ConnectorTableMetadata tableMetadata = getTableMetadata(tableHandle);
+            TestingColumnHandle columnHandle = (TestingColumnHandle) column;
+            ConnectorTableMetadata newTableMetadata = new ConnectorTableMetadata(
+                    tableMetadata.getTable(),
+                    tableMetadata.getColumns().stream()
+                            .map(tableColumn -> Objects.equals(tableColumn.getName(), columnHandle.getName()) ? withComment(tableColumn, comment) : tableColumn)
+                            .collect(toImmutableList()),
+                    tableMetadata.getProperties(),
+                    tableMetadata.getComment());
+            tables.put(tableMetadata.getTable(), newTableMetadata);
+        }
+
+        @Override
+        public void setViewColumnComment(Session session, QualifiedObjectName viewName, String columnName, Optional<String> comment)
+        {
+            ViewDefinition view = views.get(viewName.asSchemaTableName());
+            views.put(
+                    viewName.asSchemaTableName(),
+                    new ViewDefinition(
+                            view.getOriginalSql(),
+                            view.getCatalog(),
+                            view.getSchema(),
+                            view.getColumns().stream()
+                                    .map(currentViewColumn -> columnName.equals(currentViewColumn.name()) ? new ViewColumn(currentViewColumn.name(), currentViewColumn.type(), comment) : currentViewColumn)
+                                    .collect(toImmutableList()),
+                            view.getComment(),
+                            view.getRunAsIdentity(),
+                            view.getPath()));
+        }
+
+        @Override
         public void renameMaterializedView(Session session, QualifiedObjectName source, QualifiedObjectName target)
         {
             SchemaTableName oldViewName = source.asSchemaTableName();
             materializedViews.put(target.asSchemaTableName(), verifyNotNull(materializedViews.get(oldViewName), "Materialized View not found %s", oldViewName));
             materializedViews.remove(oldViewName);
+        }
+
+        @Override
+        public ResolvedFunction getCoercion(OperatorType operatorType, Type fromType, Type toType)
+        {
+            return delegate.getCoercion(operatorType, fromType, toType);
+        }
+
+        private static ColumnMetadata withComment(ColumnMetadata tableColumn, Optional<String> comment)
+        {
+            return ColumnMetadata.builderFrom(tableColumn)
+                    .setComment(comment)
+                    .build();
         }
     }
 }

@@ -14,27 +14,28 @@
 package io.trino.split;
 
 import com.google.common.util.concurrent.ListenableFuture;
-import io.trino.connector.CatalogName;
-import io.trino.execution.Lifespan;
 import io.trino.metadata.Split;
-import io.trino.spi.connector.ConnectorPartitionHandle;
+import io.trino.spi.connector.CatalogHandle;
 
 import java.io.Closeable;
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
 public interface SplitSource
         extends Closeable
 {
-    CatalogName getCatalogName();
+    CatalogHandle getCatalogHandle();
 
-    ListenableFuture<SplitBatch> getNextBatch(ConnectorPartitionHandle partitionHandle, Lifespan lifespan, int maxSize);
+    ListenableFuture<SplitBatch> getNextBatch(int maxSize);
 
     @Override
     void close();
 
     boolean isFinished();
+
+    Optional<List<Object>> getTableExecuteSplitsInfo();
 
     class SplitBatch
     {
@@ -53,7 +54,7 @@ public interface SplitSource
         }
 
         /**
-         * Returns <tt>true</tt> if all splits for the requested driver group have been returned.
+         * Returns {@code true<} if all splits for the requested driver group have been returned.
          * In other hands, splits returned from this and all previous invocations of {@link #getNextBatch}
          * form the complete set of splits in the requested driver group.
          */

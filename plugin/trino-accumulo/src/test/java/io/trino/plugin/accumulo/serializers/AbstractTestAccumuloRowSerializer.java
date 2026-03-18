@@ -22,19 +22,16 @@ import io.trino.spi.type.TypeSignatureParameter;
 import org.apache.accumulo.core.data.Key;
 import org.apache.accumulo.core.data.Mutation;
 import org.apache.accumulo.core.data.Value;
-import org.joda.time.DateTime;
-import org.joda.time.DateTimeZone;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
-import java.sql.Date;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.LocalDate;
 import java.util.AbstractMap.SimpleImmutableEntry;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
@@ -42,14 +39,14 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.TimeType.TIME;
+import static io.trino.spi.type.TimeType.TIME_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
-import static org.testng.Assert.assertEquals;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public abstract class AbstractTestAccumuloRowSerializer
 {
@@ -70,11 +67,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         List<Object> expected = ImmutableList.of("a", "b", "c");
         byte[] data = serializer.encode(type, AccumuloRowSerializer.getBlockFromArray(VARCHAR, expected));
         List<Object> actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = AccumuloRowSerializer.getArrayFromBlock(VARCHAR, serializer.getArray(COLUMN_NAME, type));
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -85,34 +82,33 @@ public abstract class AbstractTestAccumuloRowSerializer
         Type type = BOOLEAN;
         byte[] data = serializer.encode(type, true);
         boolean actual = serializer.decode(type, data);
-        assertEquals(actual, true);
+        assertThat(actual).isEqualTo(true);
 
         deserializeData(serializer, data);
         actual = serializer.getBoolean(COLUMN_NAME);
-        assertEquals(actual, true);
+        assertThat(actual).isEqualTo(true);
 
         data = serializer.encode(type, false);
         actual = serializer.decode(type, data);
-        assertEquals(actual, false);
+        assertThat(actual).isEqualTo(false);
 
         deserializeData(serializer, data);
         actual = serializer.getBoolean(COLUMN_NAME);
-        assertEquals(actual, false);
+        assertThat(actual).isEqualTo(false);
     }
 
     @Test
     public void testDate()
             throws Exception
     {
-        Date expected = new Date(new DateTime(2001, 2, 3, 4, 5, 6, DateTimeZone.UTC).getMillis());
+        long expected = LocalDate.parse("2001-02-03").toEpochDay();
         AccumuloRowSerializer serializer = serializerClass.getConstructor().newInstance();
         byte[] data = serializer.encode(DATE, expected);
 
         deserializeData(serializer, data);
-        Date actual = serializer.getDate(COLUMN_NAME);
+        long actual = serializer.getDate(COLUMN_NAME);
 
-        // Convert milliseconds to days so they can be compared regardless of the time of day
-        assertEquals(MILLISECONDS.toDays(actual.getTime()), MILLISECONDS.toDays(expected.getTime()));
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -124,11 +120,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Double expected = 123.45678;
         byte[] data = serializer.encode(type, expected);
         Double actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getDouble(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -140,11 +136,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Float expected = 123.45678f;
         byte[] data = serializer.encode(type, expected);
         Float actual = ((Double) serializer.decode(type, data)).floatValue();
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getFloat(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -157,11 +153,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         byte[] data = serializer.encode(type, expected);
         @SuppressWarnings("unchecked")
         Integer actual = ((Long) serializer.decode(type, data)).intValue();
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getInt(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -173,11 +169,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Long expected = 123456L;
         byte[] data = serializer.encode(type, expected);
         Long actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getLong(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -185,17 +181,17 @@ public abstract class AbstractTestAccumuloRowSerializer
             throws Exception
     {
         AccumuloRowSerializer serializer = serializerClass.getConstructor().newInstance();
-        Type type = createTestMetadataManager().getParameterizedType(StandardTypes.MAP, ImmutableList.of(
+        Type type = TESTING_TYPE_MANAGER.getParameterizedType(StandardTypes.MAP, ImmutableList.of(
                 TypeSignatureParameter.typeParameter(VARCHAR.getTypeSignature()),
                 TypeSignatureParameter.typeParameter(BIGINT.getTypeSignature())));
         Map<Object, Object> expected = ImmutableMap.of("a", 1L, "b", 2L, "3", 3L);
-        byte[] data = serializer.encode(type, AccumuloRowSerializer.getBlockFromMap(type, expected));
+        byte[] data = serializer.encode(type, AccumuloRowSerializer.getSqlMapFromMap(type, expected));
         Map<Object, Object> actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
-        actual = AccumuloRowSerializer.getMapFromBlock(type, serializer.getMap(COLUMN_NAME, type));
-        assertEquals(actual, expected);
+        actual = AccumuloRowSerializer.getMapFromSqlMap(type, serializer.getMap(COLUMN_NAME, type));
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -207,11 +203,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Short expected = 12345;
         byte[] data = serializer.encode(type, expected);
         Short actual = ((Long) serializer.decode(type, data)).shortValue();
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getShort(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -219,15 +215,15 @@ public abstract class AbstractTestAccumuloRowSerializer
             throws Exception
     {
         AccumuloRowSerializer serializer = serializerClass.getConstructor().newInstance();
-        Type type = TIME;
+        Type type = TIME_MILLIS;
         Time expected = new Time(new java.util.Date().getTime());
         byte[] data = serializer.encode(type, expected);
         Time actual = new Time(serializer.decode(type, data));
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getTime(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -239,11 +235,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Timestamp expected = new Timestamp(new java.util.Date().getTime());
         byte[] data = serializer.encode(type, expected);
         Timestamp actual = new Timestamp(serializer.decode(type, data));
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getTimestamp(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -255,11 +251,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         Byte expected = 123;
         byte[] data = serializer.encode(type, expected);
         Byte actual = ((Long) serializer.decode(type, data)).byteValue();
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getByte(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -271,11 +267,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         byte[] expected = b(UUID.randomUUID().toString());
         byte[] data = serializer.encode(type, expected);
         byte[] actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getVarbinary(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     @Test
@@ -287,11 +283,11 @@ public abstract class AbstractTestAccumuloRowSerializer
         String expected = UUID.randomUUID().toString();
         byte[] data = serializer.encode(type, expected);
         String actual = serializer.decode(type, data);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
 
         deserializeData(serializer, data);
         actual = serializer.getVarchar(COLUMN_NAME);
-        assertEquals(actual, expected);
+        assertThat(actual).isEqualTo(expected);
     }
 
     protected void deserializeData(AccumuloRowSerializer serializer, byte[] data)

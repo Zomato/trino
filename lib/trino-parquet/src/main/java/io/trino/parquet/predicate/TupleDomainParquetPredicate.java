@@ -18,21 +18,26 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.parquet.BloomFilterStore;
 import io.trino.parquet.DictionaryPage;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSourceId;
-import io.trino.parquet.RichColumnDescriptor;
 import io.trino.parquet.dictionary.Dictionary;
+import io.trino.plugin.base.type.TrinoTimestampEncoder;
 import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.UuidType;
+import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.filter2.predicate.Operators;
@@ -40,21 +45,27 @@ import org.apache.parquet.filter2.predicate.UserDefinedPredicate;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.internal.column.columnindex.ColumnIndex;
 import org.apache.parquet.internal.filter2.columnindex.ColumnIndexStore;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.joda.time.DateTimeZone;
 
 import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
+import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.parquet.ParquetTimestampUtils.decode;
-import static io.trino.parquet.ParquetTypeUtils.getLongDecimalValue;
+import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
+import static io.trino.parquet.ParquetTimestampUtils.decodeInt64Timestamp;
+import static io.trino.parquet.ParquetTimestampUtils.decodeInt96Timestamp;
 import static io.trino.parquet.ParquetTypeUtils.getShortDecimalValue;
 import static io.trino.parquet.predicate.PredicateUtils.isStatisticsOverflow;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
@@ -67,38 +78,56 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.lang.Float.floatToRawIntBits;
+import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 
 public class TupleDomainParquetPredicate
-        implements Predicate
 {
     private final TupleDomain<ColumnDescriptor> effectivePredicate;
-    private final List<RichColumnDescriptor> columns;
+    private final List<ColumnDescriptor> columns;
     private final DateTimeZone timeZone;
 
-    public TupleDomainParquetPredicate(TupleDomain<ColumnDescriptor> effectivePredicate, List<RichColumnDescriptor> columns, DateTimeZone timeZone)
+    public TupleDomainParquetPredicate(TupleDomain<ColumnDescriptor> effectivePredicate, List<ColumnDescriptor> columns, DateTimeZone timeZone)
     {
         this.effectivePredicate = requireNonNull(effectivePredicate, "effectivePredicate is null");
         this.columns = ImmutableList.copyOf(requireNonNull(columns, "columns is null"));
         this.timeZone = requireNonNull(timeZone, "timeZone is null");
     }
 
-    @Override
-    public boolean matches(long numberOfRows, Map<ColumnDescriptor, Statistics<?>> statistics, ParquetDataSourceId id)
+    /**
+     * Should the Parquet Reader process a file section with the specified statistics,
+     * and if it should, then return the columns are candidates for further inspection of more
+     * granular statistics from column index and dictionary.
+     *
+     * @param valueCounts the number of values for a column in the segment; this can be used with
+     * Statistics to determine if a column is only null
+     * @param statistics column statistics
+     * @param id Parquet file name
+     *
+     * @return Optional.empty() if statistics were sufficient to eliminate the file section.
+     * Otherwise, a list of columns for which page-level indices and dictionary could be consulted
+     * to potentially eliminate the file section. An optional with empty list is returned if there is
+     * going to be no benefit in looking at column index or dictionary for any column.
+     */
+    public Optional<List<ColumnDescriptor>> getIndexLookupCandidates(
+            Map<ColumnDescriptor, Long> valueCounts,
+            Map<ColumnDescriptor, Statistics<?>> statistics,
+            ParquetDataSourceId id)
             throws ParquetCorruptionException
     {
-        if (numberOfRows == 0) {
-            return false;
-        }
         if (effectivePredicate.isNone()) {
-            return false;
+            return Optional.empty();
         }
         Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
-        for (RichColumnDescriptor column : columns) {
+        ImmutableList.Builder<ColumnDescriptor> candidateColumns = ImmutableList.builder();
+        for (ColumnDescriptor column : columns) {
             Domain effectivePredicateDomain = effectivePredicateDomains.get(column);
             if (effectivePredicateDomain == null) {
                 continue;
@@ -107,18 +136,40 @@ public class TupleDomainParquetPredicate
             Statistics<?> columnStatistics = statistics.get(column);
             if (columnStatistics == null || columnStatistics.isEmpty()) {
                 // no stats for column
+                candidateColumns.add(column);
                 continue;
             }
 
-            Domain domain = getDomain(effectivePredicateDomain.getType(), numberOfRows, columnStatistics, id, column.toString(), timeZone);
+            Long columnValueCount = valueCounts.get(column);
+            if (columnValueCount == null) {
+                throw new IllegalArgumentException(format("Missing columnValueCount for column %s in %s", column, id));
+            }
+            Domain domain = getDomain(
+                    column,
+                    effectivePredicateDomain.getType(),
+                    columnValueCount,
+                    columnStatistics,
+                    id,
+                    timeZone);
             if (!effectivePredicateDomain.overlaps(domain)) {
-                return false;
+                return Optional.empty();
+            }
+            // If the predicate domain on a column includes the entire domain from column row-group statistics,
+            // then more granular statistics from page stats or dictionary for this column will not help to eliminate the row-group.
+            if (!effectivePredicateDomain.contains(domain)) {
+                candidateColumns.add(column);
             }
         }
-        return true;
+        return Optional.of(candidateColumns.build());
     }
 
-    @Override
+    /**
+     * Should the Parquet Reader process a file section with the specified dictionary based on that
+     * single dictionary. This is safe to check repeatedly to avoid loading more parquet dictionaries
+     * if the section can already be eliminated.
+     *
+     * @param dictionary The single column dictionary
+     */
     public boolean matches(DictionaryDescriptor dictionary)
     {
         requireNonNull(dictionary, "dictionary is null");
@@ -133,16 +184,18 @@ public class TupleDomainParquetPredicate
         return effectivePredicateDomain == null || effectivePredicateMatches(effectivePredicateDomain, dictionary);
     }
 
-    @Override
-    public boolean matches(long numberOfRows, ColumnIndexStore columnIndexStore, ParquetDataSourceId id)
+    /**
+     * Should the Parquet Reader process a file section with the specified statistics.
+     *
+     * @param valueCounts the number of values for a column in the segment; this can be used with
+     * Statistics to determine if a column is only null
+     * @param columnIndexStore column index (statistics) store
+     * @param id Parquet file name
+     */
+    public boolean matches(Map<ColumnDescriptor, Long> valueCounts, ColumnIndexStore columnIndexStore, ParquetDataSourceId id)
             throws ParquetCorruptionException
     {
         requireNonNull(columnIndexStore, "columnIndexStore is null");
-
-        if (numberOfRows == 0) {
-            return false;
-        }
-
         if (effectivePredicate.isNone()) {
             return false;
         }
@@ -150,18 +203,26 @@ public class TupleDomainParquetPredicate
         Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
                 .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
 
-        for (RichColumnDescriptor column : columns) {
+        for (ColumnDescriptor column : columns) {
             Domain effectivePredicateDomain = effectivePredicateDomains.get(column);
             if (effectivePredicateDomain == null) {
                 continue;
             }
 
+            // ParquetMetadataConverter#fromParquetColumnIndex returns null if the parquet primitive type does not support min/max stats
+            if (!isMinMaxStatsSupported(column.getPrimitiveType())) {
+                continue;
+            }
             ColumnIndex columnIndex = columnIndexStore.getColumnIndex(ColumnPath.get(column.getPath()));
             if (columnIndex == null) {
                 continue;
             }
 
-            Domain domain = getDomain(effectivePredicateDomain.getType(), numberOfRows, columnIndex, id, column);
+            Long columnValueCount = valueCounts.get(column);
+            if (columnValueCount == null) {
+                throw new IllegalArgumentException(format("Missing columnValueCount for column %s in %s", column, id));
+            }
+            Domain domain = getDomain(effectivePredicateDomain.getType(), columnValueCount, columnIndex, id, column, timeZone);
             if (!effectivePredicateDomain.overlaps(domain)) {
                 return false;
             }
@@ -170,7 +231,53 @@ public class TupleDomainParquetPredicate
         return true;
     }
 
-    @Override
+    /**
+     * Should the Parquet Reader process a file section with the specified bloomfilter Store
+     *
+     * @param bloomFilterStore bloomfilter Store
+     */
+    public boolean matches(BloomFilterStore bloomFilterStore, int domainCompactionThreshold)
+    {
+        requireNonNull(bloomFilterStore, "bloomFilterStore is null");
+
+        if (effectivePredicate.isNone()) {
+            return false;
+        }
+        Map<ColumnDescriptor, Domain> effectivePredicateDomains = effectivePredicate.getDomains()
+                .orElseThrow(() -> new IllegalStateException("Effective predicate other than none should have domains"));
+
+        for (ColumnDescriptor column : columns) {
+            Domain effectivePredicateDomain = effectivePredicateDomains.get(column);
+
+            // the bloom filter bitset contains only non-null values so isn't helpful
+            if (effectivePredicateDomain == null || effectivePredicateDomain.isNullAllowed()) {
+                continue;
+            }
+
+            Optional<Collection<Object>> discreteValues = extractDiscreteValues(domainCompactionThreshold, effectivePredicateDomain.getValues());
+            // values are not discrete, so bloom filter isn't helpful
+            if (discreteValues.isEmpty()) {
+                continue;
+            }
+
+            Optional<BloomFilter> bloomFilterOptional = bloomFilterStore.getBloomFilter(ColumnPath.get(column.getPath()));
+            if (bloomFilterOptional.isEmpty()) {
+                continue;
+            }
+            BloomFilter bloomFilter = bloomFilterOptional.get();
+            if (discreteValues.get().stream().noneMatch(value -> checkInBloomFilter(bloomFilter, value, effectivePredicateDomain.getType()))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Convert Predicate to Parquet filter if possible.
+     *
+     * @param timeZone current Parquet timezone
+     * @return Converted Parquet filter or null if conversion not possible
+     */
     public Optional<FilterPredicate> toParquetFilter(DateTimeZone timeZone)
     {
         return Optional.ofNullable(convertToParquetFilter(timeZone));
@@ -183,11 +290,11 @@ public class TupleDomainParquetPredicate
 
     @VisibleForTesting
     public static Domain getDomain(
+            ColumnDescriptor column,
             Type type,
-            long rowCount,
+            long columnValuesCount,
             Statistics<?> statistics,
             ParquetDataSourceId id,
-            String column,
             DateTimeZone timeZone)
             throws ParquetCorruptionException
     {
@@ -195,7 +302,7 @@ public class TupleDomainParquetPredicate
             return Domain.all(type);
         }
 
-        if (statistics.isNumNullsSet() && statistics.getNumNulls() == rowCount) {
+        if (statistics.isNumNullsSet() && statistics.getNumNulls() == columnValuesCount) {
             return Domain.onlyNull(type);
         }
 
@@ -206,10 +313,18 @@ public class TupleDomainParquetPredicate
         }
 
         try {
-            return getDomain(type, ImmutableList.of(statistics.genericGetMin()), ImmutableList.of(statistics.genericGetMax()), hasNullValue, timeZone);
+            Object min = statistics.genericGetMin();
+            Object max = statistics.genericGetMax();
+            return getDomain(
+                    column,
+                    type,
+                    ImmutableList.of(min instanceof Binary ? Slices.wrappedBuffer(((Binary) min).getBytes()) : min),
+                    ImmutableList.of(max instanceof Binary ? Slices.wrappedBuffer(((Binary) max).getBytes()) : max),
+                    hasNullValue,
+                    timeZone);
         }
         catch (Exception e) {
-            throw corruptionException(column, id, statistics, e);
+            throw corruptionException(column.toString(), id, statistics, e);
         }
     }
 
@@ -218,6 +333,7 @@ public class TupleDomainParquetPredicate
      * Both arrays must have the same length.
      */
     private static Domain getDomain(
+            ColumnDescriptor column,
             Type type,
             List<Object> minimums,
             List<Object> maximums,
@@ -243,7 +359,7 @@ public class TupleDomainParquetPredicate
         }
 
         if (type.equals(BIGINT) || type.equals(INTEGER) || type.equals(DATE) || type.equals(SMALLINT) || type.equals(TINYINT)) {
-            List<Range> ranges = new ArrayList<>();
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 long min = asLong(minimums.get(i));
                 long max = asLong(maximums.get(i));
@@ -251,44 +367,46 @@ public class TupleDomainParquetPredicate
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }
 
-                ranges.add(Range.range(type, min, true, max, true));
+                rangesBuilder.addRangeInclusive(min, max);
             }
 
-            return Domain.create(ValueSet.ofRanges(ranges), hasNullValue);
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
-        if (type instanceof DecimalType) {
-            DecimalType decimalType = (DecimalType) type;
-            List<Range> ranges = new ArrayList<>();
+        if (type instanceof DecimalType decimalType) {
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             if (decimalType.isShort()) {
                 for (int i = 0; i < minimums.size(); i++) {
                     Object min = minimums.get(i);
                     Object max = maximums.get(i);
 
-                    long minValue = min instanceof Binary ? getShortDecimalValue(((Binary) min).getBytes()) : asLong(min);
-                    long maxValue = min instanceof Binary ? getShortDecimalValue(((Binary) max).getBytes()) : asLong(max);
+                    long minValue = min instanceof Slice ? getShortDecimalValue(((Slice) min).getBytes()) : asLong(min);
+                    long maxValue = max instanceof Slice ? getShortDecimalValue(((Slice) max).getBytes()) : asLong(max);
 
                     if (isStatisticsOverflow(type, minValue, maxValue)) {
                         return Domain.create(ValueSet.all(type), hasNullValue);
                     }
 
-                    ranges.add(Range.range(type, minValue, true, maxValue, true));
+                    rangesBuilder.addRangeInclusive(minValue, maxValue);
                 }
             }
             else {
                 for (int i = 0; i < minimums.size(); i++) {
-                    Slice min = getLongDecimalValue(((Binary) minimums.get(i)).getBytes());
-                    Slice max = getLongDecimalValue(((Binary) maximums.get(i)).getBytes());
+                    Object min = minimums.get(i);
+                    Object max = maximums.get(i);
 
-                    ranges.add(Range.range(type, min, true, max, true));
+                    Int128 minValue = min instanceof Slice ? Int128.fromBigEndian(((Slice) min).getBytes()) : Int128.valueOf(asLong(min));
+                    Int128 maxValue = max instanceof Slice ? Int128.fromBigEndian(((Slice) max).getBytes()) : Int128.valueOf(asLong(max));
+
+                    rangesBuilder.addRangeInclusive(minValue, maxValue);
                 }
             }
 
-            return Domain.create(ValueSet.ofRanges(ranges), hasNullValue);
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
         if (type.equals(REAL)) {
-            List<Range> ranges = new ArrayList<>();
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 Float min = (Float) minimums.get(i);
                 Float max = (Float) maximums.get(i);
@@ -297,13 +415,13 @@ public class TupleDomainParquetPredicate
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }
 
-                ranges.add(Range.range(type, (long) floatToRawIntBits(min), true, (long) floatToRawIntBits(max), true));
+                rangesBuilder.addRangeInclusive((long) floatToRawIntBits(min), (long) floatToRawIntBits(max));
             }
-            return Domain.create(ValueSet.ofRanges(ranges), hasNullValue);
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
         if (type.equals(DOUBLE)) {
-            List<Range> ranges = new ArrayList<>();
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 Double min = (Double) minimums.get(i);
                 Double max = (Double) maximums.get(i);
@@ -312,45 +430,78 @@ public class TupleDomainParquetPredicate
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }
 
-                ranges.add(Range.range(type, min, true, max, true));
+                rangesBuilder.addRangeInclusive(min, max);
             }
-            return Domain.create(ValueSet.ofRanges(ranges), hasNullValue);
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
         if (type instanceof VarcharType) {
-            List<Range> ranges = new ArrayList<>();
+            SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
-                Slice min = Slices.wrappedBuffer(((Binary) minimums.get(i)).toByteBuffer());
-                Slice max = Slices.wrappedBuffer(((Binary) maximums.get(i)).toByteBuffer());
-                ranges.add(Range.range(type, min, true, max, true));
+                Slice min = (Slice) minimums.get(i);
+                Slice max = (Slice) maximums.get(i);
+                rangesBuilder.addRangeInclusive(min, max);
             }
-            return Domain.create(ValueSet.ofRanges(ranges), hasNullValue);
+            return Domain.create(rangesBuilder.build(), hasNullValue);
         }
 
         if (type instanceof TimestampType) {
-            List<Object> values = new ArrayList<>();
-            for (int i = 0; i < minimums.size(); i++) {
-                Object min = minimums.get(i);
-                Object max = maximums.get(i);
+            if (column.getPrimitiveType().getPrimitiveTypeName().equals(INT96)) {
+                TrinoTimestampEncoder<?> timestampEncoder = createTimestampEncoder((TimestampType) type, timeZone);
+                SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
+                for (int i = 0; i < minimums.size(); i++) {
+                    Object min = minimums.get(i);
+                    Object max = maximums.get(i);
 
-                // Parquet INT96 timestamp values were compared incorrectly for the purposes of producing statistics by older parquet writers, so
-                // PARQUET-1065 deprecated them. The result is that any writer that produced stats was producing unusable incorrect values, except
-                // the special case where min == max and an incorrect ordering would not be material to the result. PARQUET-1026 made binary stats
-                // available and valid in that special case
-                if (!(min instanceof Binary) || !(max instanceof Binary) || !min.equals(max)) {
+                    // Parquet INT96 timestamp values were compared incorrectly for the purposes of producing statistics by older parquet writers, so
+                    // PARQUET-1065 deprecated them. The result is that any writer that produced stats was producing unusable incorrect values, except
+                    // the special case where min == max and an incorrect ordering would not be material to the result. PARQUET-1026 made binary stats
+                    // available and valid in that special case
+                    if (!(min instanceof Slice) || !(max instanceof Slice) || !min.equals(max)) {
+                        return Domain.create(ValueSet.all(type), hasNullValue);
+                    }
+
+                    rangesBuilder.addValue(timestampEncoder.getTimestamp(decodeInt96Timestamp(Binary.fromConstantByteArray(((Slice) min).getBytes()))));
+                }
+                return Domain.create(rangesBuilder.build(), hasNullValue);
+            }
+            if (column.getPrimitiveType().getPrimitiveTypeName().equals(INT64)) {
+                LogicalTypeAnnotation logicalTypeAnnotation = column.getPrimitiveType().getLogicalTypeAnnotation();
+                if (!(logicalTypeAnnotation instanceof TimestampLogicalTypeAnnotation timestampTypeAnnotation)) {
+                    // Invalid statistics. Unit and UTC adjustment are not known
                     return Domain.create(ValueSet.all(type), hasNullValue);
                 }
 
-                values.add(createTimestampEncoder((TimestampType) type, timeZone).getTimestamp(decode((Binary) min)));
+                // Bail out if the precision is not known
+                if (timestampTypeAnnotation.getUnit() == null) {
+                    return Domain.create(ValueSet.all(type), hasNullValue);
+                }
+                TrinoTimestampEncoder<?> timestampEncoder = createTimestampEncoder((TimestampType) type, DateTimeZone.UTC);
+
+                SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
+                for (int i = 0; i < minimums.size(); i++) {
+                    long min = (long) minimums.get(i);
+                    long max = (long) maximums.get(i);
+
+                    rangesBuilder.addRangeInclusive(
+                            timestampEncoder.getTimestamp(decodeInt64Timestamp(min, timestampTypeAnnotation.getUnit())),
+                            timestampEncoder.getTimestamp(decodeInt64Timestamp(max, timestampTypeAnnotation.getUnit())));
+                }
+                return Domain.create(rangesBuilder.build(), hasNullValue);
             }
-            return Domain.multipleValues(type, values, hasNullValue);
         }
 
         return Domain.create(ValueSet.all(type), hasNullValue);
     }
 
     @VisibleForTesting
-    public Domain getDomain(Type type, long rowCount, ColumnIndex columnIndex, ParquetDataSourceId id, RichColumnDescriptor descriptor)
+    public static Domain getDomain(
+            Type type,
+            long columnValuesCount,
+            ColumnIndex columnIndex,
+            ParquetDataSourceId id,
+            ColumnDescriptor descriptor,
+            DateTimeZone timeZone)
             throws ParquetCorruptionException
     {
         if (columnIndex == null) {
@@ -359,7 +510,8 @@ public class TupleDomainParquetPredicate
 
         List<ByteBuffer> maxValues = columnIndex.getMaxValues();
         List<ByteBuffer> minValues = columnIndex.getMinValues();
-        List<Long> nullCounts = columnIndex.getNullCounts();
+        // Null counts is optional in the format, see org.apache.parquet.internal.column.columnindex.ColumnIndexBuilder for reference
+        Optional<List<Long>> nullCounts = Optional.ofNullable(columnIndex.getNullCounts());
         List<Boolean> nullPages = columnIndex.getNullPages();
 
         String columnName = descriptor.getPrimitiveType().getName();
@@ -370,27 +522,32 @@ public class TupleDomainParquetPredicate
             return Domain.all(type);
         }
 
-        long totalNullCount = nullCounts.stream()
-                .mapToLong(value -> value)
-                .sum();
-        boolean hasNullValue = totalNullCount > 0;
-
-        if (hasNullValue && totalNullCount == rowCount) {
-            return Domain.onlyNull(type);
+        boolean hasNullValue = true;
+        if (nullCounts.isPresent()) {
+            long totalNullCount = nullCounts.orElseThrow().stream()
+                    .mapToLong(value -> value)
+                    .sum();
+            if (totalNullCount == columnValuesCount) {
+                return Domain.onlyNull(type);
+            }
+            hasNullValue = totalNullCount > 0;
         }
 
         try {
             int pageCount = minValues.size();
             ColumnIndexValueConverter converter = new ColumnIndexValueConverter();
             Function<ByteBuffer, Object> converterFunction = converter.getConverter(descriptor.getPrimitiveType());
-            List<Object> min = new ArrayList<>();
-            List<Object> max = new ArrayList<>();
+            List<Object> min = new ArrayList<>(pageCount);
+            List<Object> max = new ArrayList<>(pageCount);
             for (int i = 0; i < pageCount; i++) {
+                if (nullPages.get(i)) {
+                    continue;
+                }
                 min.add(converterFunction.apply(minValues.get(i)));
                 max.add(converterFunction.apply(maxValues.get(i)));
             }
 
-            return getDomain(type, min, max, hasNullValue, timeZone);
+            return getDomain(descriptor, type, min, max, hasNullValue, timeZone);
         }
         catch (Exception e) {
             throw corruptionException(columnName, id, columnIndex, e);
@@ -426,40 +583,49 @@ public class TupleDomainParquetPredicate
         }
 
         int dictionarySize = dictionaryPage.get().getDictionarySize();
+
+        if (dictionarySize == 0) {
+            if (dictionaryDescriptor.isNullAllowed()) {
+                return Domain.onlyNull(type);
+            }
+            return Domain.none(type);
+        }
+
         DictionaryValueConverter converter = new DictionaryValueConverter(dictionary);
         Function<Integer, Object> convertFunction = converter.getConverter(columnDescriptor.getPrimitiveType());
-        List<Object> values = new ArrayList<>();
+        List<Object> values = new ArrayList<>(dictionarySize);
         for (int i = 0; i < dictionarySize; i++) {
             values.add(convertFunction.apply(i));
         }
 
         // TODO: when min == max (i.e., singleton ranges, the construction of Domains can be done more efficiently
-        return getDomain(type, values, values, true, timeZone);
+        return getDomain(columnDescriptor, type, values, values, dictionaryDescriptor.isNullAllowed(), timeZone);
     }
 
     private static ParquetCorruptionException corruptionException(String column, ParquetDataSourceId id, Statistics<?> statistics, Exception cause)
     {
-        return new ParquetCorruptionException(cause, format("Corrupted statistics for column \"%s\" in Parquet file \"%s\": [%s]", column, id, statistics));
+        return new ParquetCorruptionException(cause, id, "Corrupted statistics for column \"%s\": [%s]", column, statistics);
     }
 
     private static ParquetCorruptionException corruptionException(String column, ParquetDataSourceId id, ColumnIndex columnIndex, Exception cause)
     {
-        return new ParquetCorruptionException(cause, format("Corrupted statistics for column \"%s\" in Parquet file \"%s\". Corrupted column index: [%s]", column, id, columnIndex));
+        return new ParquetCorruptionException(cause, id, "Corrupted statistics for column \"%s\". Corrupted column index: [%s]", column, columnIndex);
     }
 
     private static boolean isCorruptedColumnIndex(
             List<ByteBuffer> minValues,
             List<ByteBuffer> maxValues,
-            List<Long> nullCounts,
+            Optional<List<Long>> nullCounts,
             List<Boolean> nullPages)
     {
-        if (maxValues == null || minValues == null || nullCounts == null || nullPages == null) {
+        if (maxValues == null || minValues == null || nullPages == null) {
             return true;
         }
 
-        return maxValues.size() != minValues.size()
-                || maxValues.size() != nullPages.size()
-                || maxValues.size() != nullCounts.size();
+        int pageCount = nullPages.size();
+        return (nullCounts.isPresent() && nullCounts.get().size() != pageCount)
+                || minValues.size() != pageCount
+                || maxValues.size() != pageCount;
     }
 
     public static long asLong(Object value)
@@ -471,11 +637,54 @@ public class TupleDomainParquetPredicate
         throw new IllegalArgumentException("Can't convert value to long: " + value.getClass().getName());
     }
 
+    /**
+     * Check if the predicateValue might be in the bloomfilter
+     *
+     * @param bloomFilter parquet bloomfilter.
+     * @param predicateValue effective discrete predicate value.
+     * @param sqlType Type that contains information about the type schema from connector's metadata
+     * @return true if the predicateValue might be in the bloomfilter, false if the predicateValue absolutely is not in the bloomfilter
+     */
+    @VisibleForTesting
+    public static boolean checkInBloomFilter(BloomFilter bloomFilter, Object predicateValue, Type sqlType)
+    {
+        // TODO: Support TIMESTAMP, CHAR and DECIMAL
+        if (sqlType == TINYINT || sqlType == SMALLINT || sqlType == INTEGER || sqlType == DATE) {
+            return bloomFilter.findHash(bloomFilter.hash(toIntExact(((Number) predicateValue).longValue())));
+        }
+        if (sqlType == BIGINT) {
+            return bloomFilter.findHash(bloomFilter.hash(((Number) predicateValue).longValue()));
+        }
+        else if (sqlType == DOUBLE) {
+            return bloomFilter.findHash(bloomFilter.hash(((Double) predicateValue).doubleValue()));
+        }
+        else if (sqlType == REAL) {
+            return bloomFilter.findHash(bloomFilter.hash(intBitsToFloat(toIntExact(((Number) predicateValue).longValue()))));
+        }
+        else if (sqlType instanceof VarcharType || sqlType instanceof VarbinaryType) {
+            return bloomFilter.findHash(bloomFilter.hash(Binary.fromConstantByteBuffer(((Slice) predicateValue).toByteBuffer())));
+        }
+        else if (sqlType instanceof UuidType) {
+            return bloomFilter.findHash(bloomFilter.hash(Binary.fromConstantByteArray(((Slice) predicateValue).getBytes())));
+        }
+
+        return true;
+    }
+
+    private static Optional<Collection<Object>> extractDiscreteValues(int domainCompactionThreshold, ValueSet valueSet)
+    {
+        if (!valueSet.isDiscreteSet()) {
+            return valueSet.tryExpandRanges(domainCompactionThreshold);
+        }
+
+        return Optional.of(valueSet.getDiscreteSet());
+    }
+
     private FilterPredicate convertToParquetFilter(DateTimeZone timeZone)
     {
         FilterPredicate filter = null;
 
-        for (RichColumnDescriptor column : columns) {
+        for (ColumnDescriptor column : columns) {
             Domain domain = effectivePredicate.getDomains().get().get(column);
             if (domain == null || domain.isNone()) {
                 continue;
@@ -485,9 +694,14 @@ public class TupleDomainParquetPredicate
                 continue;
             }
 
+            // ParquetMetadataConverter#fromParquetColumnIndex returns null if the parquet primitive type does not support min/max stats
+            if (!isMinMaxStatsSupported(column.getPrimitiveType())) {
+                continue;
+            }
+
             FilterPredicate columnFilter = FilterApi.userDefined(
                     new TrinoIntColumn(ColumnPath.get(column.getPath())),
-                    new DomainUserDefinedPredicate(domain, timeZone));
+                    new DomainUserDefinedPredicate<>(column, domain, timeZone));
             if (filter == null) {
                 filter = columnFilter;
             }
@@ -506,11 +720,13 @@ public class TupleDomainParquetPredicate
             extends UserDefinedPredicate<T>
             implements Serializable // Required by argument of FilterApi.userDefined call
     {
+        private final ColumnDescriptor columnDescriptor;
         private final Domain columnDomain;
         private final DateTimeZone timeZone;
 
-        public DomainUserDefinedPredicate(Domain domain, DateTimeZone timeZone)
+        public DomainUserDefinedPredicate(ColumnDescriptor columnDescriptor, Domain domain, DateTimeZone timeZone)
         {
+            this.columnDescriptor = requireNonNull(columnDescriptor, "columnDescriptor is null");
             this.columnDomain = domain;
             this.timeZone = timeZone;
         }
@@ -532,7 +748,15 @@ public class TupleDomainParquetPredicate
                 return false;
             }
 
-            Domain domain = getDomain(columnDomain.getType(), ImmutableList.of(statistic.getMin()), ImmutableList.of(statistic.getMax()), true, timeZone);
+            T min = statistic.getMin();
+            T max = statistic.getMax();
+            Domain domain = getDomain(
+                    columnDescriptor,
+                    columnDomain.getType(),
+                    ImmutableList.of(min instanceof Binary ? Slices.wrappedBuffer(((Binary) min).getBytes()) : min),
+                    ImmutableList.of(max instanceof Binary ? Slices.wrappedBuffer(((Binary) max).getBytes()) : max),
+                    true,
+                    timeZone);
             return !columnDomain.overlaps(domain);
         }
 
@@ -542,6 +766,15 @@ public class TupleDomainParquetPredicate
             // Since we don't use LogicalNotUserDefined, this method is not called.
             // To be safe, we just keep the record by returning false.
             return false;
+        }
+
+        @Override
+        public String toString()
+        {
+            return toStringHelper(this)
+                    .add("columnDescriptor", columnDescriptor)
+                    .add("columnDomain", columnDomain)
+                    .toString();
         }
     }
 
@@ -553,23 +786,14 @@ public class TupleDomainParquetPredicate
 
         private Function<ByteBuffer, Object> getConverter(PrimitiveType primitiveType)
         {
-            switch (primitiveType.getPrimitiveTypeName()) {
-                case BOOLEAN:
-                    return (buffer) -> buffer.get(0) != 0;
-                case INT32:
-                    return (buffer) -> buffer.order(LITTLE_ENDIAN).getInt(0);
-                case INT64:
-                    return (buffer) -> buffer.order(LITTLE_ENDIAN).getLong(0);
-                case FLOAT:
-                    return (buffer) -> buffer.order(LITTLE_ENDIAN).getFloat(0);
-                case DOUBLE:
-                    return (buffer) -> buffer.order(LITTLE_ENDIAN).getDouble(0);
-                case FIXED_LEN_BYTE_ARRAY:
-                case BINARY:
-                case INT96:
-                default:
-                    return (buffer) -> Binary.fromReusedByteBuffer(buffer);
-            }
+            return switch (primitiveType.getPrimitiveTypeName()) {
+                case BOOLEAN -> buffer -> buffer.get(0) != 0;
+                case INT32 -> buffer -> buffer.order(LITTLE_ENDIAN).getInt(0);
+                case INT64 -> buffer -> buffer.order(LITTLE_ENDIAN).getLong(0);
+                case FLOAT -> buffer -> buffer.order(LITTLE_ENDIAN).getFloat(0);
+                case DOUBLE -> buffer -> buffer.order(LITTLE_ENDIAN).getDouble(0);
+                case FIXED_LEN_BYTE_ARRAY, BINARY, INT96 -> Slices::wrappedHeapBuffer;
+            };
         }
     }
 
@@ -584,21 +808,14 @@ public class TupleDomainParquetPredicate
 
         private Function<Integer, Object> getConverter(PrimitiveType primitiveType)
         {
-            switch (primitiveType.getPrimitiveTypeName()) {
-                case INT32:
-                    return (i) -> dictionary.decodeToInt(i);
-                case INT64:
-                    return (i) -> dictionary.decodeToLong(i);
-                case FLOAT:
-                    return (i) -> dictionary.decodeToFloat(i);
-                case DOUBLE:
-                    return (i) -> dictionary.decodeToDouble(i);
-                case FIXED_LEN_BYTE_ARRAY:
-                case BINARY:
-                case INT96:
-                default:
-                    return (i) -> dictionary.decodeToBinary(i);
-            }
+            return switch (primitiveType.getPrimitiveTypeName()) {
+                case BOOLEAN -> throw new ParquetDecodingException("Dictionary encoding does not support: " + primitiveType.getPrimitiveTypeName());
+                case INT32 -> dictionary::decodeToInt;
+                case INT64 -> dictionary::decodeToLong;
+                case FLOAT -> dictionary::decodeToFloat;
+                case DOUBLE -> dictionary::decodeToDouble;
+                case FIXED_LEN_BYTE_ARRAY, BINARY, INT96 -> dictionary::decodeToSlice;
+            };
         }
     }
 

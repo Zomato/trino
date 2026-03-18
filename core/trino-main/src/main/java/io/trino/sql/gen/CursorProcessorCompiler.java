@@ -26,7 +26,7 @@ import io.airlift.bytecode.control.IfStatement;
 import io.airlift.bytecode.control.WhileLoop;
 import io.airlift.bytecode.instruction.LabelNode;
 import io.airlift.slice.Slice;
-import io.trino.metadata.Metadata;
+import io.trino.metadata.FunctionManager;
 import io.trino.operator.DriverYieldSignal;
 import io.trino.operator.project.CursorProcessorOutput;
 import io.trino.spi.PageBuilder;
@@ -63,11 +63,11 @@ import static java.lang.String.format;
 public class CursorProcessorCompiler
         implements BodyCompiler
 {
-    private final Metadata metadata;
+    private final FunctionManager functionManager;
 
-    public CursorProcessorCompiler(Metadata metadata)
+    public CursorProcessorCompiler(FunctionManager functionManager)
     {
-        this.metadata = metadata;
+        this.functionManager = functionManager;
     }
 
     @Override
@@ -208,15 +208,15 @@ public class CursorProcessorCompiler
                     lambdaExpression,
                     methodName,
                     containerClassDefinition,
-                    compiledLambdaMap.build(),
+                    compiledLambdaMap.buildOrThrow(),
                     callSiteBinder,
                     cachedInstanceBinder,
-                    metadata);
+                    functionManager);
             compiledLambdaMap.put(lambdaExpression, compiledLambda);
             counter++;
         }
 
-        return compiledLambdaMap.build();
+        return compiledLambdaMap.buildOrThrow();
     }
 
     private void generateFilterMethod(
@@ -239,7 +239,7 @@ public class CursorProcessorCompiler
                 callSiteBinder,
                 cachedInstanceBinder,
                 fieldReferenceCompiler(cursor),
-                metadata,
+                functionManager,
                 compiledLambdaMap);
 
         LabelNode end = new LabelNode("end");
@@ -270,7 +270,7 @@ public class CursorProcessorCompiler
         Parameter output = arg("output", BlockBuilder.class);
         MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), methodName, type(void.class), session, cursor, output);
 
-        method.comment("Projection: %s", projection.toString());
+        method.comment("Projection: %s", projection);
 
         Scope scope = method.getScope();
         Variable wasNullVariable = scope.declareVariable(type(boolean.class), "wasNull");
@@ -279,7 +279,7 @@ public class CursorProcessorCompiler
                 callSiteBinder,
                 cachedInstanceBinder,
                 fieldReferenceCompiler(cursor),
-                metadata,
+                functionManager,
                 compiledLambdaMap);
 
         method.getBody()
@@ -288,7 +288,7 @@ public class CursorProcessorCompiler
                 .getVariable(output)
                 .comment("evaluate projection: " + projection.toString())
                 .append(compiler.compile(projection, scope))
-                .append(generateWrite(callSiteBinder, scope, wasNullVariable, projection.getType()))
+                .append(generateWrite(callSiteBinder, scope, wasNullVariable, projection.type()))
                 .ret();
     }
 
@@ -299,8 +299,8 @@ public class CursorProcessorCompiler
             @Override
             public BytecodeNode visitInputReference(InputReferenceExpression node, Scope scope)
             {
-                int field = node.getField();
-                Type type = node.getType();
+                int field = node.field();
+                Type type = node.type();
                 Variable wasNullVariable = scope.getVariable("wasNull");
 
                 Class<?> javaType = type.getJavaType();

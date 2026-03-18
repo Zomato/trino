@@ -16,119 +16,165 @@ package io.trino.testing;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Closer;
+import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import com.google.inject.Key;
 import com.google.inject.Module;
 import io.airlift.discovery.server.testing.TestingDiscoveryServer;
+import io.airlift.http.server.HttpServer;
 import io.airlift.log.Logger;
-import io.airlift.testing.Assertions;
-import io.airlift.units.Duration;
+import io.airlift.log.Logging;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SpanProcessor;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import io.trino.Session;
 import io.trino.Session.SessionBuilder;
-import io.trino.connector.CatalogName;
+import io.trino.connector.CoordinatorDynamicCatalogManager;
 import io.trino.cost.StatsCalculator;
+import io.trino.execution.FailureInjector.InjectedFailureType;
 import io.trino.execution.QueryManager;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.AllNodes;
-import io.trino.metadata.InternalNode;
-import io.trino.metadata.Metadata;
+import io.trino.metadata.FunctionBundle;
 import io.trino.metadata.QualifiedObjectName;
-import io.trino.metadata.SqlFunction;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.server.BasicQueryInfo;
+import io.trino.server.PluginManager;
+import io.trino.server.SessionPropertyDefaults;
+import io.trino.server.testing.FactoryConfiguration;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.spi.ErrorType;
 import io.trino.spi.Plugin;
 import io.trino.spi.QueryId;
 import io.trino.spi.eventlistener.EventListener;
+import io.trino.spi.eventlistener.QueryCompletedEvent;
 import io.trino.spi.security.SystemAccessControl;
 import io.trino.split.PageSourceManager;
 import io.trino.split.SplitManager;
+import io.trino.sql.PlannerContext;
+import io.trino.sql.analyzer.QueryExplainer;
+import io.trino.sql.parser.SqlParser;
 import io.trino.sql.planner.NodePartitioningManager;
 import io.trino.sql.planner.Plan;
+import io.trino.testing.containers.OpenTracingCollector;
 import io.trino.transaction.TransactionManager;
+import org.eclipse.jetty.server.Connector;
+import org.eclipse.jetty.server.Server;
 import org.intellij.lang.annotations.Language;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Field;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
-import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.MoreObjects.firstNonNull;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.util.Modules.EMPTY_MODULE;
+import static io.airlift.log.Level.DEBUG;
+import static io.airlift.log.Level.ERROR;
+import static io.airlift.log.Level.WARN;
+import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.airlift.units.Duration.nanosSince;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
+import static java.lang.Boolean.parseBoolean;
+import static java.lang.System.getenv;
+import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
-import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class DistributedQueryRunner
         implements QueryRunner
 {
     private static final Logger log = Logger.get(DistributedQueryRunner.class);
     private static final String ENVIRONMENT = "testing";
+    private static final AtomicInteger unclosedInstances = new AtomicInteger();
 
-    private final TestingDiscoveryServer discoveryServer;
-    private final TestingTrinoServer coordinator;
-    private final Optional<TestingTrinoServer> backupCoordinator;
-    private List<TestingTrinoServer> servers;
+    private TestingDiscoveryServer discoveryServer;
+    private TestingTrinoServer coordinator;
+    private Optional<TestingTrinoServer> backupCoordinator;
+    private Consumer<Map<String, String>> registerNewWorker;
+    private final InMemorySpanExporter spanExporter = InMemorySpanExporter.create();
+    private final List<TestingTrinoServer> servers = new CopyOnWriteArrayList<>();
+    private final List<FunctionBundle> functionBundles = new CopyOnWriteArrayList<>(ImmutableList.of(CustomFunctionBundle.CUSTOM_FUNCTIONS));
+    private final List<Plugin> plugins = new CopyOnWriteArrayList<>();
 
     private final Closer closer = Closer.create();
 
-    private final TestingTrinoClient trinoClient;
+    private TestingTrinoClient trinoClient;
 
     private final ReadWriteLock lock = new ReentrantReadWriteLock();
+    private final AtomicInteger concurrentQueries = new AtomicInteger();
+    private volatile boolean spansValid = true;
 
-    public static Builder builder(Session defaultSession)
+    private boolean closed;
+
+    public static Builder<?> builder(Session defaultSession)
     {
-        return new Builder(defaultSession);
+        return new Builder<>(defaultSession);
     }
 
     private DistributedQueryRunner(
             Session defaultSession,
-            int nodeCount,
+            int workerCount,
             Map<String, String> extraProperties,
             Map<String, String> coordinatorProperties,
             Optional<Map<String, String>> backupCoordinatorProperties,
             String environment,
             Module additionalModule,
             Optional<Path> baseDataDir,
-            List<SystemAccessControl> systemAccessControls,
-            List<EventListener> eventListeners)
+            Optional<FactoryConfiguration> systemAccessControlConfiguration,
+            Optional<List<SystemAccessControl>> systemAccessControls,
+            List<EventListener> eventListeners,
+            List<AutoCloseable> extraCloseables,
+            TestingTrinoClientFactory testingTrinoClientFactory)
             throws Exception
     {
         requireNonNull(defaultSession, "defaultSession is null");
 
-        if (backupCoordinatorProperties.isPresent()) {
-            checkArgument(nodeCount >= 2, "the nodeCount must be greater than or equal to two!");
-        }
+        long start = System.nanoTime();
+        setupLogging();
 
         try {
-            long start = System.nanoTime();
+            long discoveryStart = System.nanoTime();
             discoveryServer = new TestingDiscoveryServer(environment);
             closer.register(() -> closeUnchecked(discoveryServer));
-            log.info("Created TestingDiscoveryServer in %s", nanosSince(start).convertToMostSuccinctTimeUnit());
+            extraCloseables.forEach(closeable -> closer.register(() -> closeUnchecked(closeable)));
+            log.debug("Created TestingDiscoveryServer in %s", nanosSince(discoveryStart));
 
-            ImmutableList.Builder<TestingTrinoServer> servers = ImmutableList.builder();
-
-            for (int i = backupCoordinatorProperties.isEmpty() ? 1 : 2; i < nodeCount; i++) {
-                TestingTrinoServer worker = closer.register(createTestingTrinoServer(
-                        discoveryServer.getBaseUrl(),
+            registerNewWorker = additionalWorkerProperties -> {
+                @SuppressWarnings("resource")
+                TestingTrinoServer ignored = createServer(
                         false,
-                        extraProperties,
+                        ImmutableMap.<String, String>builder()
+                                .putAll(extraProperties)
+                                .putAll(additionalWorkerProperties)
+                                .buildOrThrow(),
                         environment,
                         additionalModule,
                         baseDataDir,
-                        ImmutableList.of(),
-                        ImmutableList.of()));
-                servers.add(worker);
+                        Optional.empty(),
+                        Optional.of(ImmutableList.of()),
+                        ImmutableList.of());
+            };
+
+            for (int i = 0; i < workerCount; i++) {
+                registerNewWorker.accept(Map.of());
             }
 
             Map<String, String> extraCoordinatorProperties = new HashMap<>();
@@ -142,36 +188,28 @@ public class DistributedQueryRunner
                 extraCoordinatorProperties.put("web-ui.user", "admin");
             }
 
-            coordinator = closer.register(createTestingTrinoServer(
-                    discoveryServer.getBaseUrl(),
+            coordinator = createServer(
                     true,
                     extraCoordinatorProperties,
                     environment,
                     additionalModule,
                     baseDataDir,
+                    systemAccessControlConfiguration,
+                    systemAccessControls,
+                    eventListeners);
+
+            backupCoordinator = backupCoordinatorProperties.map(properties -> createServer(
+                    true,
+                    ImmutableMap.<String, String>builder()
+                            .putAll(extraProperties)
+                            .putAll(properties)
+                            .buildOrThrow(),
+                    environment,
+                    additionalModule,
+                    baseDataDir,
+                    systemAccessControlConfiguration,
                     systemAccessControls,
                     eventListeners));
-            servers.add(coordinator);
-            if (backupCoordinatorProperties.isPresent()) {
-                Map<String, String> extraBackupCoordinatorProperties = new HashMap<>();
-                extraBackupCoordinatorProperties.putAll(extraProperties);
-                extraBackupCoordinatorProperties.putAll(backupCoordinatorProperties.get());
-                backupCoordinator = Optional.of(closer.register(createTestingTrinoServer(
-                        discoveryServer.getBaseUrl(),
-                        true,
-                        extraBackupCoordinatorProperties,
-                        environment,
-                        additionalModule,
-                        baseDataDir,
-                        systemAccessControls,
-                        eventListeners)));
-                servers.add(backupCoordinator.get());
-            }
-            else {
-                backupCoordinator = Optional.empty();
-            }
-
-            this.servers = servers.build();
         }
         catch (Exception e) {
             try {
@@ -183,16 +221,72 @@ public class DistributedQueryRunner
         }
 
         // copy session using property manager in coordinator
-        defaultSession = defaultSession.toSessionRepresentation().toSession(coordinator.getMetadata().getSessionPropertyManager(), defaultSession.getIdentity().getExtraCredentials());
-        this.trinoClient = closer.register(new TestingTrinoClient(coordinator, defaultSession));
+        defaultSession = defaultSession.toSessionRepresentation().toSession(
+                coordinator.getSessionPropertyManager(),
+                defaultSession.getIdentity().getExtraCredentials(),
+                defaultSession.getExchangeEncryptionKey());
 
-        waitForAllNodesGloballyVisible();
+        this.trinoClient = closer.register(testingTrinoClientFactory.create(coordinator, defaultSession));
 
-        long start = System.nanoTime();
-        for (TestingTrinoServer server : servers) {
-            server.getMetadata().addFunctions(AbstractTestQueries.CUSTOM_FUNCTIONS);
-        }
-        log.info("Added functions in %s", nanosSince(start).convertToMostSuccinctTimeUnit());
+        ensureNodesGloballyVisible();
+        log.info("Created DistributedQueryRunner in %s (unclosed instances = %s)", nanosSince(start), unclosedInstances.incrementAndGet());
+    }
+
+    public void registerResource(AutoCloseable resource)
+    {
+        requireNonNull(resource, "resource is null");
+        checkState(!closed, "already closed");
+        closer.register(() -> {
+            try {
+                resource.close();
+            }
+            catch (Exception e) {
+                throwIfUnchecked(e);
+                throwIfInstanceOf(e, IOException.class);
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
+    private TestingTrinoServer createServer(
+            boolean coordinator,
+            Map<String, String> extraCoordinatorProperties,
+            String environment,
+            Module additionalModule,
+            Optional<Path> baseDataDir,
+            Optional<FactoryConfiguration> systemAccessControlConfiguration,
+            Optional<List<SystemAccessControl>> systemAccessControls,
+            List<EventListener> eventListeners)
+    {
+        TestingTrinoServer server = closer.register(createTestingTrinoServer(
+                discoveryServer.getBaseUrl(),
+                coordinator,
+                extraCoordinatorProperties,
+                environment,
+                additionalModule,
+                baseDataDir,
+                SimpleSpanProcessor.create(spanExporter),
+                systemAccessControlConfiguration,
+                systemAccessControls,
+                eventListeners,
+                newServer -> {
+                    functionBundles.forEach(newServer::addFunctions);
+                    plugins.forEach(newServer::installPlugin);
+                }));
+        servers.add(server);
+        return server;
+    }
+
+    private static void setupLogging()
+    {
+        Logging logging = Logging.initialize();
+        logging.setLevel("Bootstrap", WARN);
+        logging.setLevel("org.glassfish", ERROR);
+        logging.setLevel("org.eclipse.jetty.server", WARN);
+        logging.setLevel("org.hibernate.validator.internal.util.Version", WARN);
+        logging.setLevel(PluginManager.class.getName(), WARN);
+        logging.setLevel(CoordinatorDynamicCatalogManager.class.getName(), WARN);
+        logging.setLevel("io.trino.execution.scheduler.faulttolerant", DEBUG);
     }
 
     private static TestingTrinoServer createTestingTrinoServer(
@@ -202,12 +296,14 @@ public class DistributedQueryRunner
             String environment,
             Module additionalModule,
             Optional<Path> baseDataDir,
-            List<SystemAccessControl> systemAccessControls,
-            List<EventListener> eventListeners)
+            SpanProcessor spanProcessor,
+            Optional<FactoryConfiguration> systemAccessControlConfiguration,
+            Optional<List<SystemAccessControl>> systemAccessControls,
+            List<EventListener> eventListeners,
+            Consumer<TestingTrinoServer> additionalConfiguration)
     {
         long start = System.nanoTime();
         ImmutableMap.Builder<String, String> propertiesBuilder = ImmutableMap.<String, String>builder()
-                .put("internal-communication.shared-secret", "test-secret")
                 .put("query.client.timeout", "10m")
                 // Use few threads in tests to preserve resources on CI
                 .put("discovery.http-client.min-threads", "1") // default 8
@@ -215,8 +311,7 @@ public class DistributedQueryRunner
                 .put("node-manager.http-client.min-threads", "1") // default 8
                 .put("exchange.page-buffer-client.max-callback-threads", "5") // default 25
                 .put("exchange.http-client.idle-timeout", "1h")
-                .put("task.max-index-memory", "16kB") // causes index joins to fault load
-                .put("distributed-index-joins-enabled", "true");
+                .put("task.max-index-memory", "16kB"); // causes index joins to fault load
         if (coordinator) {
             propertiesBuilder.put("node-scheduler.include-coordinator", "true");
             propertiesBuilder.put("join-distribution-type", "PARTITIONED");
@@ -227,7 +322,7 @@ public class DistributedQueryRunner
             propertiesBuilder.put("scheduler.http-client.min-threads", "1"); // default 8
             propertiesBuilder.put("workerInfo.http-client.min-threads", "1"); // default 8
         }
-        HashMap<String, String> properties = new HashMap<>(propertiesBuilder.build());
+        HashMap<String, String> properties = new HashMap<>(propertiesBuilder.buildOrThrow());
         properties.putAll(extraProperties);
 
         TestingTrinoServer server = TestingTrinoServer.builder()
@@ -237,65 +332,72 @@ public class DistributedQueryRunner
                 .setDiscoveryUri(discoveryUri)
                 .setAdditionalModule(additionalModule)
                 .setBaseDataDir(baseDataDir)
+                .setSpanProcessor(spanProcessor)
+                .setSystemAccessControlConfiguration(systemAccessControlConfiguration)
                 .setSystemAccessControls(systemAccessControls)
                 .setEventListeners(eventListeners)
+                .setAdditionalConfiguration(additionalConfiguration)
                 .build();
 
         String nodeRole = coordinator ? "coordinator" : "worker";
-        log.info("Created %s TestingTrinoServer in %s: %s", nodeRole, nanosSince(start).convertToMostSuccinctTimeUnit(), server.getBaseUrl());
+        log.debug("Created TestingTrinoServer %s in %s: %s", nodeRole, nanosSince(start).convertToMostSuccinctTimeUnit(), server.getBaseUrl());
 
         return server;
     }
 
     public void addServers(int nodeCount)
+    {
+        for (int i = 0; i < nodeCount; i++) {
+            registerNewWorker.accept(Map.of());
+        }
+        ensureNodesGloballyVisible();
+    }
+
+    /**
+     * Simulate worker restart as e.g. in Kubernetes after a pod is killed.
+     */
+    public void restartWorker(TestingTrinoServer server)
             throws Exception
     {
-        ImmutableList.Builder<TestingTrinoServer> serverBuilder = new ImmutableList.Builder<TestingTrinoServer>()
-                .addAll(servers);
-        for (int i = 0; i < nodeCount; i++) {
-            TestingTrinoServer server = closer.register(createTestingTrinoServer(
-                    discoveryServer.getBaseUrl(),
-                    false,
-                    ImmutableMap.of(),
-                    ENVIRONMENT,
-                    EMPTY_MODULE,
-                    Optional.empty(),
-                    ImmutableList.of(),
-                    ImmutableList.of()));
-            serverBuilder.add(server);
-            // add functions
-            server.getMetadata().addFunctions(AbstractTestQueries.CUSTOM_FUNCTIONS);
-        }
-        servers = serverBuilder.build();
-        waitForAllNodesGloballyVisible();
+        URI baseUrl = server.getBaseUrl();
+        checkState(servers.remove(server), "Server not found: %s", server);
+        HttpServer workerHttpServer = server.getInstance(Key.get(HttpServer.class));
+        // Prevent any HTTP communication with the worker, as if the worker process was killed.
+        Field serverField = HttpServer.class.getDeclaredField("server");
+        serverField.setAccessible(true);
+        Connector httpConnector = getOnlyElement(asList(((Server) serverField.get(workerHttpServer)).getConnectors()));
+        httpConnector.stop();
+        server.close();
+
+        Map<String, String> reusePort = Map.of("http-server.http.port", Integer.toString(baseUrl.getPort()));
+        registerNewWorker.accept(reusePort);
+        // Verify the address was reused.
+        assertThat(servers.stream()
+                .map(TestingTrinoServer::getBaseUrl)
+                .filter(baseUrl::equals))
+                .hasSize(1);
+        // Do not wait for new server to be fully registered with other servers
     }
 
-    private void waitForAllNodesGloballyVisible()
-            throws InterruptedException
-    {
-        long start = System.nanoTime();
-        while (!allNodesGloballyVisible()) {
-            Assertions.assertLessThan(nanosSince(start), new Duration(10, SECONDS));
-            MILLISECONDS.sleep(10);
-        }
-        log.info("Announced servers in %s", nanosSince(start).convertToMostSuccinctTimeUnit());
-    }
-
-    private boolean allNodesGloballyVisible()
+    private void ensureNodesGloballyVisible()
     {
         for (TestingTrinoServer server : servers) {
-            AllNodes allNodes = server.refreshNodes();
-            if (!allNodes.getInactiveNodes().isEmpty() ||
-                    (allNodes.getActiveNodes().size() != servers.size())) {
-                return false;
-            }
+            AllNodes nodes = server.refreshNodes();
+            verify(nodes.getInactiveNodes().isEmpty(), "Node manager has inactive nodes");
+            verify(nodes.getActiveNodes().size() == servers.size(), "Node manager has wrong active node count");
         }
-        return true;
     }
 
     public TestingTrinoClient getClient()
     {
         return trinoClient;
+    }
+
+    @Override
+    public List<SpanData> getSpans()
+    {
+        checkState(spansValid, "No valid spans, queries were executing concurrently");
+        return spanExporter.getFinishedSpanItems();
     }
 
     @Override
@@ -317,9 +419,21 @@ public class DistributedQueryRunner
     }
 
     @Override
-    public Metadata getMetadata()
+    public PlannerContext getPlannerContext()
     {
-        return coordinator.getMetadata();
+        return coordinator.getPlannerContext();
+    }
+
+    @Override
+    public QueryExplainer getQueryExplainer()
+    {
+        return coordinator.getQueryExplainer();
+    }
+
+    @Override
+    public SessionPropertyManager getSessionPropertyManager()
+    {
+        return coordinator.getSessionPropertyManager();
     }
 
     @Override
@@ -353,19 +467,20 @@ public class DistributedQueryRunner
     }
 
     @Override
-    public TestingGroupProvider getGroupProvider()
+    public TestingGroupProviderManager getGroupProvider()
     {
         return coordinator.getGroupProvider();
     }
 
+    public SessionPropertyDefaults getSessionPropertyDefaults()
+    {
+        return coordinator.getSessionPropertyDefaults();
+    }
+
+    @Override
     public TestingTrinoServer getCoordinator()
     {
         return coordinator;
-    }
-
-    public Optional<TestingTrinoServer> getBackupCoordinator()
-    {
-        return backupCoordinator;
     }
 
     public List<TestingTrinoServer> getServers()
@@ -376,60 +491,24 @@ public class DistributedQueryRunner
     @Override
     public void installPlugin(Plugin plugin)
     {
-        long start = System.nanoTime();
-        for (TestingTrinoServer server : servers) {
-            server.installPlugin(plugin);
-        }
-        log.info("Installed plugin %s in %s", plugin.getClass().getSimpleName(), nanosSince(start).convertToMostSuccinctTimeUnit());
+        plugins.add(plugin);
+        servers.forEach(server -> server.installPlugin(plugin));
     }
 
     @Override
-    public void addFunctions(List<? extends SqlFunction> functions)
+    public void addFunctions(FunctionBundle functionBundle)
     {
-        servers.forEach(server -> server.getMetadata().addFunctions(functions));
-    }
-
-    public void createCatalog(String catalogName, String connectorName)
-    {
-        createCatalog(catalogName, connectorName, ImmutableMap.of());
+        functionBundles.add(functionBundle);
+        servers.forEach(server -> server.addFunctions(functionBundle));
     }
 
     @Override
     public void createCatalog(String catalogName, String connectorName, Map<String, String> properties)
     {
         long start = System.nanoTime();
-        Set<CatalogName> catalogNames = new HashSet<>();
-        for (TestingTrinoServer server : servers) {
-            catalogNames.add(server.createCatalog(catalogName, connectorName, properties));
-        }
-        CatalogName catalog = getOnlyElement(catalogNames);
-        log.info("Created catalog %s (%s) in %s", catalogName, catalog, nanosSince(start));
-
-        // wait for all nodes to announce the new catalog
-        start = System.nanoTime();
-        while (!isConnectionVisibleToAllNodes(catalog)) {
-            Assertions.assertLessThan(nanosSince(start), new Duration(100, SECONDS), "waiting for connector " + catalog + " to be initialized in every node");
-            try {
-                MILLISECONDS.sleep(10);
-            }
-            catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            }
-        }
-        log.info("Announced catalog %s (%s) in %s", catalogName, catalog, nanosSince(start));
-    }
-
-    private boolean isConnectionVisibleToAllNodes(CatalogName catalogName)
-    {
-        for (TestingTrinoServer server : servers) {
-            server.refreshNodes();
-            Set<InternalNode> activeNodesWithConnector = server.getActiveNodesWithConnector(catalogName);
-            if (activeNodesWithConnector.size() != servers.size()) {
-                return false;
-            }
-        }
-        return true;
+        coordinator.createCatalog(catalogName, connectorName, properties);
+        backupCoordinator.ifPresent(backup -> backup.createCatalog(catalogName, connectorName, properties));
+        log.debug("Created catalog %s in %s", catalogName, nanosSince(start));
     }
 
     @Override
@@ -457,23 +536,30 @@ public class DistributedQueryRunner
     }
 
     @Override
-    public MaterializedResult execute(@Language("SQL") String sql)
+    public MaterializedResult execute(Session session, @Language("SQL") String sql)
     {
-        lock.readLock().lock();
-        try {
-            return trinoClient.execute(sql).getResult();
-        }
-        finally {
-            lock.readLock().unlock();
-        }
+        return executeInternal(session, sql).getResult();
     }
 
     @Override
-    public MaterializedResult execute(Session session, @Language("SQL") String sql)
+    public MaterializedResultWithPlan executeWithPlan(Session session, String sql)
+    {
+        ResultWithQueryId<MaterializedResult> result = executeInternal(session, sql);
+        return new MaterializedResultWithPlan(result.getQueryId(), coordinator.getQueryPlan(result.getQueryId()), result.getResult());
+    }
+
+    private ResultWithQueryId<MaterializedResult> executeInternal(Session session, @Language("SQL") String sql)
     {
         lock.readLock().lock();
         try {
-            return trinoClient.execute(session, sql).getResult();
+            spansValid = concurrentQueries.incrementAndGet() == 1;
+            try {
+                spanExporter.reset();
+                return trinoClient.execute(session, sql);
+            }
+            finally {
+                concurrentQueries.decrementAndGet();
+            }
         }
         catch (Throwable e) {
             e.addSuppressed(new Exception("SQL: " + sql));
@@ -484,36 +570,30 @@ public class DistributedQueryRunner
         }
     }
 
-    public ResultWithQueryId<MaterializedResult> executeWithQueryId(Session session, @Language("SQL") String sql)
+    @Override
+    public Plan createPlan(Session session, String sql)
     {
-        lock.readLock().lock();
+        // session must be in a transaction registered with the transaction manager in this query runner
+        getTransactionManager().getTransactionInfo(session.getRequiredTransactionId());
+
+        spansValid = concurrentQueries.incrementAndGet() == 1;
         try {
-            return trinoClient.execute(session, sql);
+            spanExporter.reset();
+            return coordinator.getQueryExplainer().getLogicalPlan(
+                    session,
+                    coordinator.getInstance(Key.get(SqlParser.class)).createStatement(sql),
+                    ImmutableList.of(),
+                    WarningCollector.NOOP,
+                    createPlanOptimizersStatsCollector());
         }
         finally {
-            lock.readLock().unlock();
+            concurrentQueries.decrementAndGet();
         }
-    }
-
-    @Override
-    public MaterializedResultWithPlan executeWithPlan(Session session, String sql, WarningCollector warningCollector)
-    {
-        ResultWithQueryId<MaterializedResult> resultWithQueryId = executeWithQueryId(session, sql);
-        return new MaterializedResultWithPlan(resultWithQueryId.getResult().toTestTypes(), getQueryPlan(resultWithQueryId.getQueryId()));
-    }
-
-    @Override
-    public Plan createPlan(Session session, String sql, WarningCollector warningCollector)
-    {
-        QueryId queryId = executeWithQueryId(session, sql).getQueryId();
-        Plan queryPlan = getQueryPlan(queryId);
-        coordinator.getQueryManager().cancelQuery(queryId);
-        return queryPlan;
     }
 
     public Plan getQueryPlan(QueryId queryId)
     {
-        return coordinator.getQueryPlan(queryId);
+        return coordinator.getQueryPlan(queryId).orElseThrow();
     }
 
     @Override
@@ -523,8 +603,39 @@ public class DistributedQueryRunner
     }
 
     @Override
+    public void injectTaskFailure(
+            String traceToken,
+            int stageId,
+            int partitionId,
+            int attemptId,
+            InjectedFailureType injectionType,
+            Optional<ErrorType> errorType)
+    {
+        for (TestingTrinoServer server : servers) {
+            server.injectTaskFailure(
+                    traceToken,
+                    stageId,
+                    partitionId,
+                    attemptId,
+                    injectionType,
+                    errorType);
+        }
+    }
+
+    @Override
+    public void loadExchangeManager(String name, Map<String, String> properties)
+    {
+        for (TestingTrinoServer server : servers) {
+            server.loadExchangeManager(name, properties);
+        }
+    }
+
+    @Override
     public final void close()
     {
+        if (closed) {
+            return;
+        }
         cancelAllQueries();
         try {
             closer.close();
@@ -532,6 +643,18 @@ public class DistributedQueryRunner
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+        discoveryServer = null;
+        coordinator = null;
+        backupCoordinator = Optional.empty();
+        registerNewWorker = _ -> {
+            throw new IllegalStateException("Already closed");
+        };
+        servers.clear();
+        functionBundles.clear();
+        plugins.clear();
+        unclosedInstances.decrementAndGet();
+        trinoClient = null;
+        closed = true;
     }
 
     private void cancelAllQueries()
@@ -561,137 +684,275 @@ public class DistributedQueryRunner
         }
     }
 
-    public static class Builder
+    public static class Builder<SELF extends Builder<?>>
     {
         private Session defaultSession;
-        private int nodeCount = 3;
-        private Map<String, String> extraProperties = new HashMap<>();
+        private boolean withTracing;
+        private int workerCount = 2;
+        private Map<String, String> extraProperties = ImmutableMap.of();
         private Map<String, String> coordinatorProperties = ImmutableMap.of();
         private Optional<Map<String, String>> backupCoordinatorProperties = Optional.empty();
+        private Consumer<QueryRunner> additionalSetup = queryRunner -> {};
         private String environment = ENVIRONMENT;
         private Module additionalModule = EMPTY_MODULE;
         private Optional<Path> baseDataDir = Optional.empty();
-        private List<SystemAccessControl> systemAccessControls = ImmutableList.of();
+        private Optional<FactoryConfiguration> systemAccessControlConfiguration = Optional.empty();
+        private Optional<List<SystemAccessControl>> systemAccessControls = Optional.empty();
         private List<EventListener> eventListeners = ImmutableList.of();
+        private ImmutableList.Builder<AutoCloseable> extraCloseables = ImmutableList.builder();
+        private TestingTrinoClientFactory testingTrinoClientFactory = TestingTrinoClient::new;
 
         protected Builder(Session defaultSession)
         {
             this.defaultSession = requireNonNull(defaultSession, "defaultSession is null");
+            String tracingEnabled = firstNonNull(getenv("TESTS_TRACING_ENABLED"), "false");
+            this.withTracing = parseBoolean(tracingEnabled) || tracingEnabled.equals("1");
         }
 
-        public Builder amendSession(Function<SessionBuilder, SessionBuilder> amendSession)
+        @CanIgnoreReturnValue
+        public SELF amendSession(Function<SessionBuilder, SessionBuilder> amendSession)
         {
             SessionBuilder builder = Session.builder(defaultSession);
             this.defaultSession = amendSession.apply(builder).build();
-            return this;
+            return self();
         }
 
-        public Builder setNodeCount(int nodeCount)
+        @CanIgnoreReturnValue
+        public SELF setWorkerCount(int workerCount)
         {
-            this.nodeCount = nodeCount;
-            return this;
+            this.workerCount = workerCount;
+            return self();
         }
 
-        public Builder setExtraProperties(Map<String, String> extraProperties)
+        @CanIgnoreReturnValue
+        public SELF setExtraProperties(Map<String, String> extraProperties)
         {
-            this.extraProperties = new HashMap<>(extraProperties);
-            return this;
+            this.extraProperties = ImmutableMap.copyOf(extraProperties);
+            return self();
         }
 
-        public Builder addExtraProperty(String key, String value)
+        @CanIgnoreReturnValue
+        public SELF addExtraProperties(Map<String, String> extraProperties)
         {
-            this.extraProperties.put(key, value);
-            return this;
+            this.extraProperties = addProperties(this.extraProperties, extraProperties);
+            return self();
         }
 
-        public Builder setCoordinatorProperties(Map<String, String> coordinatorProperties)
+        @CanIgnoreReturnValue
+        public SELF addExtraProperty(String key, String value)
         {
-            this.coordinatorProperties = coordinatorProperties;
-            return this;
+            this.extraProperties = addProperty(this.extraProperties, key, value);
+            return self();
         }
 
-        public Builder setBackupCoordinatorProperties(Map<String, String> backupCoordinatorProperties)
+        @CanIgnoreReturnValue
+        public SELF setCoordinatorProperties(Map<String, String> coordinatorProperties)
+        {
+            this.coordinatorProperties = ImmutableMap.copyOf(coordinatorProperties);
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF addCoordinatorProperty(String key, String value)
+        {
+            this.coordinatorProperties = addProperty(this.coordinatorProperties, key, value);
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF setBackupCoordinatorProperties(Map<String, String> backupCoordinatorProperties)
         {
             this.backupCoordinatorProperties = Optional.of(backupCoordinatorProperties);
-            return this;
+            return self();
         }
 
         /**
-         * Sets coordinator properties being equal to a map containing given key and value.
-         * Note, that calling this method OVERWRITES previously set property values.
-         * As a result, it should only be used when only one coordinator property needs to be set.
+         * Additional configuration to be applied on {@link QueryRunner} being built.
+         * Invoked after engine configuration is applied, but before connector-specific configurations
+         * (if any) are applied.
          */
-        public Builder setSingleCoordinatorProperty(String key, String value)
+        @CanIgnoreReturnValue
+        public SELF setAdditionalSetup(Consumer<QueryRunner> additionalSetup)
         {
-            return setCoordinatorProperties(ImmutableMap.of(key, value));
+            this.additionalSetup = requireNonNull(additionalSetup, "additionalSetup is null");
+            return self();
         }
 
-        public Builder setEnvironment(String environment)
+        @CanIgnoreReturnValue
+        public SELF setEnvironment(String environment)
         {
             this.environment = environment;
-            return this;
+            return self();
         }
 
-        public Builder setAdditionalModule(Module additionalModule)
+        @CanIgnoreReturnValue
+        public SELF setAdditionalModule(Module additionalModule)
         {
             this.additionalModule = requireNonNull(additionalModule, "additionalModules is null");
-            return this;
+            return self();
         }
 
-        public Builder setBaseDataDir(Optional<Path> baseDataDir)
+        @CanIgnoreReturnValue
+        public SELF setBaseDataDir(Optional<Path> baseDataDir)
         {
             this.baseDataDir = requireNonNull(baseDataDir, "baseDataDir is null");
-            return this;
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF setSystemAccessControl(String name, Map<String, String> configuration)
+        {
+            this.systemAccessControlConfiguration = Optional.of(new FactoryConfiguration(name, configuration));
+            return self();
         }
 
         @SuppressWarnings("unused")
-        public Builder setSystemAccessControl(SystemAccessControl systemAccessControl)
+        @CanIgnoreReturnValue
+        public SELF setSystemAccessControl(SystemAccessControl systemAccessControl)
         {
             return setSystemAccessControls(ImmutableList.of(requireNonNull(systemAccessControl, "systemAccessControl is null")));
         }
 
         @SuppressWarnings("unused")
-        public Builder setSystemAccessControls(List<SystemAccessControl> systemAccessControls)
+        @CanIgnoreReturnValue
+        public SELF setSystemAccessControls(List<SystemAccessControl> systemAccessControls)
         {
-            this.systemAccessControls = ImmutableList.copyOf(requireNonNull(systemAccessControls, "systemAccessControls is null"));
-            return this;
+            this.systemAccessControls = Optional.of(ImmutableList.copyOf(requireNonNull(systemAccessControls, "systemAccessControls is null")));
+            return self();
         }
 
         @SuppressWarnings("unused")
-        public Builder setEventListener(EventListener eventListener)
+        @CanIgnoreReturnValue
+        public SELF setEventListener(EventListener eventListener)
         {
             return setEventListeners(ImmutableList.of(requireNonNull(eventListener, "eventListener is null")));
         }
 
         @SuppressWarnings("unused")
-        public Builder setEventListeners(List<EventListener> eventListeners)
+        @CanIgnoreReturnValue
+        public SELF setEventListeners(List<EventListener> eventListeners)
         {
             this.eventListeners = ImmutableList.copyOf(requireNonNull(eventListeners, "eventListeners is null"));
-            return this;
+            return self();
         }
 
-        public Builder enableBackupCoordinator()
+        @SuppressWarnings("unused")
+        @CanIgnoreReturnValue
+        public SELF setTestingTrinoClientFactory(TestingTrinoClientFactory testingTrinoClientFactory)
+        {
+            this.testingTrinoClientFactory = requireNonNull(testingTrinoClientFactory, "testingTrinoClientFactory is null");
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF enableBackupCoordinator()
         {
             if (backupCoordinatorProperties.isEmpty()) {
                 setBackupCoordinatorProperties(ImmutableMap.of());
             }
-            return this;
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF registerResource(AutoCloseable closeable)
+        {
+            checkState(extraCloseables != null, "query runner is already built");
+            extraCloseables.add(requireNonNull(closeable, "closeable is null"));
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF registerResources(Iterable<? extends AutoCloseable> closeables)
+        {
+            closeables.forEach(this::registerResource);
+            return self();
+        }
+
+        @CanIgnoreReturnValue
+        public SELF withTracing()
+        {
+            this.withTracing = true;
+            return self();
+        }
+
+        @SuppressWarnings("unchecked")
+        protected SELF self()
+        {
+            return (SELF) this;
         }
 
         public DistributedQueryRunner build()
                 throws Exception
         {
-            return new DistributedQueryRunner(
+            if (withTracing) {
+                OpenTracingCollector collector = new OpenTracingCollector();
+                collector.start();
+                extraCloseables.add(collector);
+                addExtraProperties(Map.of("tracing.enabled", "true", "tracing.exporter.endpoint", collector.getExporterEndpoint().toString()));
+                checkState(eventListeners.isEmpty(), "eventListeners already set");
+                setEventListener(new EventListener()
+                {
+                    @Override
+                    public void queryCompleted(QueryCompletedEvent queryCompletedEvent)
+                    {
+                        String queryId = queryCompletedEvent.getMetadata().getQueryId();
+                        log.info("TRACING: %s :: %s", queryId, collector.searchForQueryId(queryId));
+                    }
+                });
+            }
+
+            Optional<FactoryConfiguration> systemAccessControlConfiguration = this.systemAccessControlConfiguration;
+            Optional<List<SystemAccessControl>> systemAccessControls = this.systemAccessControls;
+            if (systemAccessControlConfiguration.isEmpty() && systemAccessControls.isEmpty()) {
+                systemAccessControls = Optional.of(ImmutableList.of());
+            }
+
+            DistributedQueryRunner queryRunner = new DistributedQueryRunner(
                     defaultSession,
-                    nodeCount,
+                    workerCount,
                     extraProperties,
                     coordinatorProperties,
                     backupCoordinatorProperties,
                     environment,
                     additionalModule,
                     baseDataDir,
+                    systemAccessControlConfiguration,
                     systemAccessControls,
-                    eventListeners);
+                    eventListeners,
+                    extraCloseables.build(),
+                    testingTrinoClientFactory);
+            extraCloseables = null;
+
+            try {
+                additionalSetup.accept(queryRunner);
+            }
+            catch (Throwable e) {
+                closeAllSuppress(e, queryRunner);
+                throw e;
+            }
+
+            return queryRunner;
         }
+
+        protected static Map<String, String> addProperties(Map<String, String> properties, Map<String, String> update)
+        {
+            return ImmutableMap.<String, String>builder()
+                    .putAll(requireNonNull(properties, "properties is null"))
+                    .putAll(requireNonNull(update, "update is null"))
+                    .buildOrThrow();
+        }
+
+        protected static ImmutableMap<String, String> addProperty(Map<String, String> extraProperties, String key, String value)
+        {
+            return ImmutableMap.<String, String>builder()
+                    .putAll(requireNonNull(extraProperties, "properties is null"))
+                    .put(requireNonNull(key, "key is null"), requireNonNull(value, "value is null"))
+                    .buildOrThrow();
+        }
+    }
+
+    public interface TestingTrinoClientFactory
+    {
+        TestingTrinoClient create(TestingTrinoServer server, Session session);
     }
 }

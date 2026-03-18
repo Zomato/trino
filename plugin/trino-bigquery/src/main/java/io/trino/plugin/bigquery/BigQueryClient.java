@@ -13,14 +13,18 @@
  */
 package io.trino.plugin.bigquery;
 
-import com.google.cloud.BaseServiceException;
 import com.google.cloud.bigquery.BigQuery;
+import com.google.cloud.bigquery.BigQuery.DatasetDeleteOption;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.Dataset;
 import com.google.cloud.bigquery.DatasetId;
 import com.google.cloud.bigquery.DatasetInfo;
 import com.google.cloud.bigquery.Job;
+import com.google.cloud.bigquery.JobConfiguration;
+import com.google.cloud.bigquery.JobException;
 import com.google.cloud.bigquery.JobInfo;
+import com.google.cloud.bigquery.JobStatistics;
+import com.google.cloud.bigquery.JobStatistics.QueryStatistics;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.Schema;
 import com.google.cloud.bigquery.Table;
@@ -30,11 +34,17 @@ import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TableResult;
 import com.google.cloud.http.BaseHttpServiceException;
 import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
 
@@ -44,58 +54,106 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import static com.google.cloud.bigquery.JobStatistics.QueryStatistics.StatementType.SELECT;
+import static com.google.cloud.bigquery.TableDefinition.Type.EXTERNAL;
+import static com.google.cloud.bigquery.TableDefinition.Type.MATERIALIZED_VIEW;
+import static com.google.cloud.bigquery.TableDefinition.Type.SNAPSHOT;
 import static com.google.cloud.bigquery.TableDefinition.Type.TABLE;
 import static com.google.cloud.bigquery.TableDefinition.Type.VIEW;
+import static com.google.common.base.MoreObjects.firstNonNull;
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_AMBIGUOUS_OBJECT_NAME;
-import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED;
-import static io.trino.plugin.bigquery.BigQueryUtil.convertToBigQueryException;
-import static io.trino.plugin.bigquery.Conversions.isSupportedType;
+import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_FAILED_TO_EXECUTE_QUERY;
+import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_INVALID_STATEMENT;
+import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_LISTING_DATASET_ERROR;
+import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_LISTING_TABLE_ERROR;
+import static io.trino.plugin.bigquery.BigQuerySessionProperties.createDisposition;
+import static io.trino.plugin.bigquery.BigQuerySessionProperties.isQueryResultsCacheEnabled;
+import static io.trino.plugin.bigquery.BigQueryUtil.quote;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
-import static java.util.UUID.randomUUID;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.stream.Collectors.joining;
 
 public class BigQueryClient
 {
     private static final Logger log = Logger.get(BigQueryClient.class);
+    private static final int PAGE_SIZE = 100;
+
+    // BigQuery has different table_type in `INFORMATION_SCHEMA` than API responses that returns TableDefinition.Type
+    // see https://cloud.google.com/bigquery/docs/information-schema-tables#schema
+    static final Map<TableDefinition.Type, String> TABLE_TYPES = ImmutableMap.<TableDefinition.Type, String>builder()
+            .put(TABLE, "BASE TABLE")
+            .put(VIEW, "VIEW")
+            .put(MATERIALIZED_VIEW, "MATERIALIZED VIEW")
+            .put(EXTERNAL, "EXTERNAL")
+            .put(SNAPSHOT, "SNAPSHOT")
+            .buildOrThrow();
 
     private final BigQuery bigQuery;
-    private final Optional<String> viewMaterializationProject;
-    private final Optional<String> viewMaterializationDataset;
+    private final BigQueryLabelFactory labelFactory;
+    private final BigQueryTypeManager typeManager;
+    private final ViewMaterializationCache materializationCache;
     private final boolean caseInsensitiveNameMatching;
-    private final Cache<String, Optional<RemoteDatabaseObject>> remoteDatasets;
-    private final Cache<TableId, Optional<RemoteDatabaseObject>> remoteTables;
-    private final Cache<String, TableInfo> destinationTableCache;
+    private final LoadingCache<String, List<DatasetId>> remoteDatasetIdCache;
+    private final Cache<String, Map<String, RemoteDatabaseObject>> remoteDatasetCaseInsentiveCache;
+    private final Cache<DatasetId, Map<TableId, RemoteDatabaseObject>> remoteTableCaseInsentiveCache;
+    private final Optional<String> configProjectId;
 
-    public BigQueryClient(BigQuery bigQuery, BigQueryConfig config)
+    public BigQueryClient(
+            BigQuery bigQuery,
+            BigQueryLabelFactory labelFactory,
+            BigQueryTypeManager typeManager,
+            boolean caseInsensitiveNameMatching,
+            Duration caseInsensitiveNameMatchingCacheTtl,
+            ViewMaterializationCache materializationCache,
+            Duration metadataCacheTtl,
+            Optional<String> configProjectId)
     {
-        this.bigQuery = bigQuery;
-        this.viewMaterializationProject = config.getViewMaterializationProject();
-        this.viewMaterializationDataset = config.getViewMaterializationDataset();
-        Duration caseInsensitiveNameMatchingCacheTtl = requireNonNull(config.getCaseInsensitiveNameMatchingCacheTtl(), "caseInsensitiveNameMatchingCacheTtl is null");
+        this.bigQuery = requireNonNull(bigQuery, "bigQuery is null");
+        this.labelFactory = requireNonNull(labelFactory, "labelFactory is null");
+        this.typeManager = requireNonNull(typeManager, "typeManager is null");
+        this.materializationCache = requireNonNull(materializationCache, "materializationCache is null");
+        this.caseInsensitiveNameMatching = caseInsensitiveNameMatching;
+        this.remoteDatasetIdCache = EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(metadataCacheTtl.toMillis(), MILLISECONDS)
+                .shareNothingWhenDisabled()
+                .build(CacheLoader.from(this::listDatasetIdsFromBigQuery));
+        this.remoteDatasetCaseInsentiveCache = buildCache(caseInsensitiveNameMatchingCacheTtl);
+        this.remoteTableCaseInsentiveCache = buildCache(caseInsensitiveNameMatchingCacheTtl);
+        this.configProjectId = requireNonNull(configProjectId, "projectId is null");
+    }
 
-        this.caseInsensitiveNameMatching = config.isCaseInsensitiveNameMatching();
-        CacheBuilder<Object, Object> remoteNamesCacheBuilder = CacheBuilder.newBuilder()
-                .expireAfterWrite(caseInsensitiveNameMatchingCacheTtl.toMillis(), MILLISECONDS);
-        this.remoteDatasets = remoteNamesCacheBuilder.build();
-        this.remoteTables = remoteNamesCacheBuilder.build();
-        this.destinationTableCache = CacheBuilder.newBuilder()
-                .expireAfterWrite(config.getViewsCacheTtl().toMillis(), MILLISECONDS)
-                .maximumSize(1000)
+    private static <K, V> Cache<K, V> buildCache(Duration cachingTtl)
+    {
+        return EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(cachingTtl.toMillis(), MILLISECONDS)
+                .shareNothingWhenDisabled()
                 .build();
     }
 
+    public Optional<RemoteDatabaseObject> toRemoteDataset(DatasetId datasetId)
+    {
+        return toRemoteDataset(datasetId.getProject(), datasetId.getDataset());
+    }
+
     public Optional<RemoteDatabaseObject> toRemoteDataset(String projectId, String datasetName)
+    {
+        return toRemoteDataset(projectId, datasetName, () -> listDatasetIds(projectId));
+    }
+
+    public Optional<RemoteDatabaseObject> toRemoteDataset(String projectId, String datasetName, Supplier<List<DatasetId>> datasetIds)
     {
         requireNonNull(projectId, "projectId is null");
         requireNonNull(datasetName, "datasetName is null");
@@ -104,40 +162,36 @@ public class BigQueryClient
             return Optional.of(RemoteDatabaseObject.of(datasetName));
         }
 
-        Optional<RemoteDatabaseObject> remoteDataset = remoteDatasets.getIfPresent(datasetName);
-        if (remoteDataset != null) {
-            return remoteDataset;
-        }
+        try {
+            Map<String, RemoteDatabaseObject> datasetMap = remoteDatasetCaseInsentiveCache.get(projectId, () -> {
+                Map<String, RemoteDatabaseObject> mapping = new HashMap<>();
+                for (DatasetId dataset : datasetIds.get()) {
+                    mapping.merge(
+                            dataset.getDataset().toLowerCase(ENGLISH),
+                            RemoteDatabaseObject.of(dataset.getDataset()),
+                            (currentValue, collision) -> currentValue.registerCollision(collision.getOnlyRemoteName()));
+                }
+                return mapping;
+            });
 
-        // cache miss, reload the cache
-        Map<String, Optional<RemoteDatabaseObject>> mapping = new HashMap<>();
-        for (Dataset dataset : listDatasets(projectId)) {
-            mapping.merge(
-                    dataset.getDatasetId().getDataset().toLowerCase(ENGLISH),
-                    Optional.of(RemoteDatabaseObject.of(dataset.getDatasetId().getDataset())),
-                    (currentValue, collision) -> currentValue.map(current -> current.registerCollision(collision.get().getOnlyRemoteName())));
+            return Optional.ofNullable(datasetMap.get(datasetName));
         }
-
-        // explicitly cache the information if the requested dataset doesn't exist
-        if (!mapping.containsKey(datasetName)) {
-            mapping.put(datasetName, Optional.empty());
+        catch (ExecutionException e) {
+            return Optional.empty();
         }
-
-        verify(mapping.containsKey(datasetName));
-        return mapping.get(datasetName);
     }
 
-    public Optional<RemoteDatabaseObject> toRemoteTable(String projectId, String remoteDatasetName, String tableName)
+    public Optional<RemoteDatabaseObject> toRemoteTable(ConnectorSession session, String projectId, String remoteDatasetName, String tableName)
     {
-        return toRemoteTable(projectId, remoteDatasetName, tableName, () -> listTables(DatasetId.of(projectId, remoteDatasetName), TABLE, VIEW));
+        return toRemoteTable(projectId, remoteDatasetName, tableName, () -> findTableIdsIgnoreCase(session, DatasetId.of(projectId, remoteDatasetName), tableName));
     }
 
-    public Optional<RemoteDatabaseObject> toRemoteTable(String projectId, String remoteDatasetName, String tableName, Iterable<Table> tables)
+    public Optional<RemoteDatabaseObject> toRemoteTable(String projectId, String remoteDatasetName, String tableName, Iterable<TableId> tableIds)
     {
-        return toRemoteTable(projectId, remoteDatasetName, tableName, () -> tables);
+        return toRemoteTable(projectId, remoteDatasetName, tableName, () -> tableIds);
     }
 
-    private Optional<RemoteDatabaseObject> toRemoteTable(String projectId, String remoteDatasetName, String tableName, Supplier<Iterable<Table>> tables)
+    private Optional<RemoteDatabaseObject> toRemoteTable(String projectId, String remoteDatasetName, String tableName, Supplier<Iterable<TableId>> tableIds)
     {
         requireNonNull(projectId, "projectId is null");
         requireNonNull(remoteDatasetName, "remoteDatasetName is null");
@@ -148,27 +202,24 @@ public class BigQueryClient
         }
 
         TableId cacheKey = TableId.of(projectId, remoteDatasetName, tableName);
-        Optional<RemoteDatabaseObject> remoteTable = remoteTables.getIfPresent(cacheKey);
-        if (remoteTable != null) {
-            return remoteTable;
-        }
+        DatasetId datasetId = DatasetId.of(projectId, remoteDatasetName);
+        try {
+            Map<TableId, RemoteDatabaseObject> tableMap = remoteTableCaseInsentiveCache.get(datasetId, () -> {
+                Map<TableId, RemoteDatabaseObject> mapping = new HashMap<>();
+                for (TableId table : tableIds.get()) {
+                    mapping.merge(
+                            tableIdToLowerCase(table),
+                            RemoteDatabaseObject.of(table.getTable()),
+                            (currentValue, collision) -> currentValue.registerCollision(collision.getOnlyRemoteName()));
+                }
+                return mapping;
+            });
 
-        // cache miss, reload the cache
-        Map<TableId, Optional<RemoteDatabaseObject>> mapping = new HashMap<>();
-        for (Table table : tables.get()) {
-            mapping.merge(
-                    tableIdToLowerCase(table.getTableId()),
-                    Optional.of(RemoteDatabaseObject.of(table.getTableId().getTable())),
-                    (currentValue, collision) -> currentValue.map(current -> current.registerCollision(collision.get().getOnlyRemoteName())));
+            return Optional.ofNullable(tableMap.get(cacheKey));
         }
-
-        // explicitly cache the information if the requested table doesn't exist
-        if (!mapping.containsKey(cacheKey)) {
-            mapping.put(cacheKey, Optional.empty());
+        catch (ExecutionException e) {
+            return Optional.empty();
         }
-
-        verify(mapping.containsKey(cacheKey));
-        return mapping.get(cacheKey);
     }
 
     private static TableId tableIdToLowerCase(TableId tableId)
@@ -186,51 +237,111 @@ public class BigQueryClient
 
     public Optional<TableInfo> getTable(TableId remoteTableId)
     {
-        return Optional.ofNullable(bigQuery.getTable(remoteTableId));
-    }
-
-    public TableInfo getCachedTable(Duration viewExpiration, TableInfo remoteTableId, List<String> requiredColumns)
-    {
-        String query = selectSql(remoteTableId, requiredColumns);
-        log.debug("query is %s", query);
         try {
-            return destinationTableCache.get(query,
-                    new DestinationTableBuilder(this, viewExpiration, query, remoteTableId.getTableId()));
+            return Optional.ofNullable(bigQuery.getTable(remoteTableId));
         }
-        catch (ExecutionException e) {
-            throw new TrinoException(BIGQUERY_VIEW_DESTINATION_TABLE_CREATION_FAILED, "Error creating destination table", e);
+        catch (BigQueryException e) {
+            // getTable method throws an exception in some situations, e.g. wild card tables
+            return Optional.empty();
         }
     }
 
-    public String getProjectId()
+    public TableInfo getCachedTable(Duration viewExpiration, TableInfo remoteTableId, List<String> requiredColumns, Optional<String> filter)
+    {
+        String query = selectSql(remoteTableId.getTableId(), requiredColumns, filter);
+        log.debug("query is %s", query);
+        return materializationCache.getCachedTable(this, query, viewExpiration, remoteTableId);
+    }
+
+    /**
+     * The Google Cloud Project ID that will be used to create the underlying BigQuery read session.
+     * Effectively, this is the project that will be used for billing attribution.
+     */
+    public String getParentProjectId()
     {
         return bigQuery.getOptions().getProjectId();
     }
 
-    public Iterable<Dataset> listDatasets(String projectId)
+    /**
+     * The Google Cloud Project ID where the data resides.
+     */
+    public String getProjectId()
     {
-        return bigQuery.listDatasets(projectId).iterateAll();
+        String projectId = configProjectId.orElseGet(() -> bigQuery.getOptions().getProjectId());
+        checkState(projectId.toLowerCase(ENGLISH).equals(projectId), "projectId must be lowercase but it's " + projectId);
+        return projectId;
     }
 
-    public Iterable<Table> listTables(DatasetId remoteDatasetId, TableDefinition.Type... types)
+    protected DatasetId toDatasetId(String schemaName)
     {
-        Set<TableDefinition.Type> allowedTypes = ImmutableSet.copyOf(types);
-        Iterable<Table> allTables = bigQuery.listTables(remoteDatasetId).iterateAll();
-        return stream(allTables)
-                .filter(table -> allowedTypes.contains(table.getDefinition().getType()))
+        return DatasetId.of(getProjectId(), schemaName);
+    }
+
+    protected String toSchemaName(DatasetId datasetId)
+    {
+        return datasetId.getDataset();
+    }
+
+    public List<DatasetId> listDatasetIds(String projectId)
+    {
+        try {
+            return remoteDatasetIdCache.get(projectId);
+        }
+        catch (ExecutionException e) {
+            throw new TrinoException(BIGQUERY_LISTING_DATASET_ERROR, "Failed to retrieve datasets from BigQuery", e);
+        }
+    }
+
+    private List<DatasetId> listDatasetIdsFromBigQuery(String projectId)
+    {
+        // BigQuery.listDatasets returns partial information on each dataset. See javadoc for more details.
+        return stream(bigQuery.listDatasets(projectId, BigQuery.DatasetListOption.pageSize(PAGE_SIZE)).iterateAll())
+                .map(Dataset::getDatasetId)
                 .collect(toImmutableList());
     }
 
-    private TableId createDestinationTable(TableId remoteTableId)
+    public Iterable<TableId> listTableIds(DatasetId remoteDatasetId)
     {
-        String project = viewMaterializationProject.orElse(remoteTableId.getProject());
-        String dataset = viewMaterializationDataset.orElse(remoteTableId.getDataset());
-
-        String name = format("_pbc_%s", randomUUID().toString().toLowerCase(ENGLISH).replace("-", ""));
-        return TableId.of(project, dataset, name);
+        // BigQuery.listTables returns partial information on each table. See javadoc for more details.
+        Iterable<Table> allTables;
+        try {
+            allTables = bigQuery.listTables(remoteDatasetId, BigQuery.TableListOption.pageSize(PAGE_SIZE)).iterateAll();
+        }
+        catch (BigQueryException e) {
+            throw new TrinoException(BIGQUERY_LISTING_TABLE_ERROR, "Failed to retrieve tables from BigQuery", e);
+        }
+        return stream(allTables)
+                .filter(table -> TABLE_TYPES.containsKey(table.getDefinition().getType()))
+                .map(TableInfo::getTableId)
+                .collect(toImmutableList());
     }
 
-    private Table update(TableInfo table)
+    public Iterable<TableId> findTableIdsIgnoreCase(ConnectorSession session, DatasetId remoteDatasetId, String tableName)
+    {
+        try {
+            TableResult tableNamesMatchingResults = executeQuery(session, """
+                    SELECT table_name
+                    FROM %s.%s.INFORMATION_SCHEMA.TABLES
+                    WHERE LOWER(table_name) = '%s' AND table_type IN (%s)""".formatted(
+                    quote(remoteDatasetId.getProject()),
+                    quote(remoteDatasetId.getDataset()),
+                    tableName.toLowerCase(ENGLISH),
+                    TABLE_TYPES.values().stream().map(value -> "'" + value + "'").collect(Collectors.joining(","))));
+
+            return tableNamesMatchingResults.streamAll()
+                    .map(row -> TableId.of(remoteDatasetId.getProject(), remoteDatasetId.getDataset(), row.getFirst().getStringValue()))
+                    .collect(toImmutableList());
+        }
+        catch (TrinoException e) {
+            if (e.getMessage().contains("Dataset %s:%s was not found".formatted(remoteDatasetId.getProject(), remoteDatasetId.getDataset()))) {
+                // means that schema is missing, let MetadataManager handle it gracefully
+                return ImmutableList.of();
+            }
+            throw e;
+        }
+    }
+
+    Table update(TableInfo table)
     {
         return bigQuery.update(table);
     }
@@ -238,76 +349,191 @@ public class BigQueryClient
     public void createSchema(DatasetInfo datasetInfo)
     {
         bigQuery.create(datasetInfo);
+        remoteDatasetIdCache.invalidate(datasetInfo.getDatasetId().getProject());
+        remoteDatasetCaseInsentiveCache.invalidate(datasetInfo.getDatasetId().getProject());
     }
 
-    public void dropSchema(DatasetId datasetId)
+    public void dropSchema(DatasetId datasetId, boolean cascade)
     {
-        bigQuery.delete(datasetId);
+        if (cascade) {
+            bigQuery.delete(datasetId, DatasetDeleteOption.deleteContents());
+        }
+        else {
+            bigQuery.delete(datasetId);
+        }
+        remoteDatasetIdCache.invalidate(datasetId.getProject());
+        remoteDatasetCaseInsentiveCache.invalidate(datasetId.getProject());
     }
 
     public void createTable(TableInfo tableInfo)
     {
         bigQuery.create(tableInfo);
+        remoteTableCaseInsentiveCache.invalidate(DatasetId.of(tableInfo.getTableId().getProject(), tableInfo.getTableId().getDataset()));
     }
 
     public void dropTable(TableId tableId)
     {
         bigQuery.delete(tableId);
+        remoteTableCaseInsentiveCache.invalidate(DatasetId.of(tableId.getProject(), tableId.getDataset()));
     }
 
-    private Job create(JobInfo jobInfo)
+    Job create(JobInfo jobInfo)
     {
         return bigQuery.create(jobInfo);
     }
 
-    public TableResult query(String sql)
+    public long executeUpdate(ConnectorSession session, QueryJobConfiguration job)
     {
+        log.debug("Execute query: %s", job.getQuery());
+        return execute(session, job).getTotalRows();
+    }
+
+    public TableResult executeQuery(ConnectorSession session, String sql)
+    {
+        log.debug("Execute query: %s", sql);
+        QueryJobConfiguration job = QueryJobConfiguration.newBuilder(sql)
+                .setUseQueryCache(isQueryResultsCacheEnabled(session))
+                .setCreateDisposition(createDisposition(session))
+                .build();
+        return execute(session, job);
+    }
+
+    private TableResult execute(ConnectorSession session, QueryJobConfiguration job)
+    {
+        QueryJobConfiguration jobWithQueryLabel = job.toBuilder()
+                .setLabels(labelFactory.getLabels(session))
+                .build();
         try {
-            return bigQuery.query(QueryJobConfiguration.of(sql));
+            return bigQuery.query(jobWithQueryLabel);
+        }
+        catch (BigQueryException | JobException e) {
+            throw new TrinoException(BIGQUERY_FAILED_TO_EXECUTE_QUERY, "Failed to run the query: " + firstNonNull(e.getMessage(), e), e);
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new BigQueryException(BaseHttpServiceException.UNKNOWN_CODE, format("Failed to run the query [%s]", sql), e);
+            throw new BigQueryException(BaseHttpServiceException.UNKNOWN_CODE, format("Failed to run the query [%s]", job.getQuery()), e);
         }
     }
 
-    private String selectSql(TableInfo remoteTable, List<String> requiredColumns)
+    public Schema getSchema(String sql)
     {
-        String columns = requiredColumns.isEmpty() ? "*" :
-                requiredColumns.stream().map(column -> format("`%s`", column)).collect(joining(","));
+        log.debug("Get schema from query: %s", sql);
+        JobInfo jobInfo = JobInfo.of(QueryJobConfiguration.newBuilder(sql).setDryRun(true).build());
 
-        return selectSql(remoteTable.getTableId(), columns);
+        JobStatistics statistics;
+        try {
+            statistics = bigQuery.create(jobInfo).getStatistics();
+        }
+        catch (BigQueryException e) {
+            throw new TrinoException(BIGQUERY_INVALID_STATEMENT, "Failed to get schema for query: " + sql, e);
+        }
+
+        QueryStatistics queryStatistics = (QueryStatistics) statistics;
+        if (!queryStatistics.getStatementType().equals(SELECT)) {
+            throw new TrinoException(BIGQUERY_INVALID_STATEMENT, "Unsupported statement type: " + queryStatistics.getStatementType());
+        }
+
+        return requireNonNull(queryStatistics.getSchema(), "Cannot determine schema for query");
     }
 
-    // assuming the SELECT part is properly formatted, can be used to call functions such as COUNT and SUM
-    public String selectSql(TableId table, String formattedColumns)
+    public boolean useStorageApi(String sql, TableId destinationTable)
+    {
+        JobInfo jobInfo = JobInfo.of(QueryJobConfiguration.newBuilder(sql).setDryRun(true).setDestinationTable(destinationTable).build());
+        try {
+            bigQuery.create(jobInfo);
+        }
+        catch (BigQueryException e) {
+            if (e.getMessage().startsWith("Duplicate column names in the result are not supported when a destination table is present.")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public TableId getDestinationTable(String sql)
+    {
+        log.debug("Get destination table from query: %s", sql);
+        JobInfo jobInfo = JobInfo.of(QueryJobConfiguration.newBuilder(sql).setDryRun(true).build());
+
+        JobConfiguration jobConfiguration;
+        try {
+            jobConfiguration = bigQuery.create(jobInfo).getConfiguration();
+        }
+        catch (BigQueryException e) {
+            throw new TrinoException(BIGQUERY_INVALID_STATEMENT, "Failed to get destination table for query. " + firstNonNull(e.getMessage(), e), e);
+        }
+
+        return requireNonNull(((QueryJobConfiguration) jobConfiguration).getDestinationTable(), "Cannot determine destination table for query");
+    }
+
+    public static String selectSql(TableId table, List<String> requiredColumns, Optional<String> filter)
+    {
+        String columns = requiredColumns.stream().map(column -> format("`%s`", column)).collect(joining(","));
+        return selectSql(table, columns, filter);
+    }
+
+    public static String selectSql(TableId table, String formattedColumns, Optional<String> filter)
     {
         String tableName = fullTableName(table);
-        return format("SELECT %s FROM `%s`", formattedColumns, tableName);
+        String query = format("SELECT %s FROM `%s`", formattedColumns, tableName);
+        if (filter.isEmpty()) {
+            return query;
+        }
+        return query + " WHERE " + filter.get();
     }
 
-    private String fullTableName(TableId remoteTableId)
+    private static String fullTableName(TableId remoteTableId)
     {
-        String remoteSchemaName = remoteTableId.getDataset();
-        String remoteTableName = remoteTableId.getTable();
-        remoteTableId = TableId.of(remoteTableId.getProject(), remoteSchemaName, remoteTableName);
         return format("%s.%s.%s", remoteTableId.getProject(), remoteTableId.getDataset(), remoteTableId.getTable());
+    }
+
+    public Stream<RelationCommentMetadata> listRelationCommentMetadata(ConnectorSession session, BigQueryClient client, String schemaName)
+    {
+        TableResult result = client.executeQuery(session, """
+                SELECT tbls.table_name, options.option_value
+                FROM %1$s.`INFORMATION_SCHEMA`.`TABLES` tbls
+                LEFT JOIN %1$s.`INFORMATION_SCHEMA`.`TABLE_OPTIONS` options
+                ON tbls.table_schema = options.table_schema AND tbls.table_name = options.table_name AND options.option_name = 'description'
+                """.formatted(quote(schemaName)));
+        return result.streamValues()
+                .map(row -> {
+                    Optional<String> comment = row.get(1).isNull() ? Optional.empty() : Optional.of(unquoteOptionValue(row.get(1).getStringValue()));
+                    return new RelationCommentMetadata(new SchemaTableName(schemaName, row.get(0).getStringValue()), false, comment);
+                });
+    }
+
+    private static String unquoteOptionValue(String quoted)
+    {
+        // option_value returns quoted string, e.g. "test data"
+        return quoted.substring(1, quoted.length() - 1)
+                .replace("\"\"", "\"")
+                .replace("\\\\", "\\")
+                .replace("\\\"", "\"");
     }
 
     public List<BigQueryColumnHandle> getColumns(BigQueryTableHandle tableHandle)
     {
-        TableInfo tableInfo = getTable(tableHandle.getRemoteTableName().toTableId())
-                .orElseThrow(() -> new TableNotFoundException(tableHandle.getSchemaTableName()));
+        if (tableHandle.projectedColumns().isPresent()) {
+            return tableHandle.projectedColumns().get();
+        }
+        checkArgument(tableHandle.isNamedRelation(), "Cannot get columns for %s", tableHandle);
+
+        TableInfo tableInfo = getTable(tableHandle.asPlainTable().getRemoteTableName().toTableId())
+                .orElseThrow(() -> new TableNotFoundException(tableHandle.asPlainTable().getSchemaTableName()));
+        return buildColumnHandles(tableInfo);
+    }
+
+    public List<BigQueryColumnHandle> buildColumnHandles(TableInfo tableInfo)
+    {
         Schema schema = tableInfo.getDefinition().getSchema();
         if (schema == null) {
-            throw new TableNotFoundException(
-                    tableHandle.getSchemaTableName(),
-                    format("Table '%s' has no schema", tableHandle.getSchemaTableName()));
+            SchemaTableName schemaTableName = new SchemaTableName(tableInfo.getTableId().getDataset(), tableInfo.getTableId().getTable());
+            throw new TableNotFoundException(schemaTableName, format("Table '%s' has no schema", schemaTableName));
         }
         return schema.getFields()
                 .stream()
-                .filter(field -> isSupportedType(field.getType()))
-                .map(Conversions::toColumnHandle)
+                .filter(typeManager::isSupportedType)
+                .map(typeManager::toColumnHandle)
                 .collect(toImmutableList());
     }
 
@@ -350,65 +576,6 @@ public class BigQueryClient
         public boolean isAmbiguous()
         {
             return remoteNames.size() > 1;
-        }
-    }
-
-    private static class DestinationTableBuilder
-            implements Callable<TableInfo>
-    {
-        private final BigQueryClient bigQueryClient;
-        private final Duration viewExpiration;
-        private final String query;
-        private final TableId remoteTable;
-
-        DestinationTableBuilder(BigQueryClient bigQueryClient, Duration viewExpiration, String query, TableId remoteTable)
-        {
-            this.bigQueryClient = requireNonNull(bigQueryClient, "bigQueryClient is null");
-            this.viewExpiration = requireNonNull(viewExpiration, "viewExpiration is null");
-            this.query = requireNonNull(query, "query is null");
-            this.remoteTable = requireNonNull(remoteTable, "remoteTable is null");
-        }
-
-        @Override
-        public TableInfo call()
-        {
-            return createTableFromQuery();
-        }
-
-        private TableInfo createTableFromQuery()
-        {
-            TableId destinationTable = bigQueryClient.createDestinationTable(remoteTable);
-            log.debug("destinationTable is %s", destinationTable);
-            JobInfo jobInfo = JobInfo.of(
-                    QueryJobConfiguration
-                            .newBuilder(query)
-                            .setDestinationTable(destinationTable)
-                            .build());
-            log.debug("running query %s", jobInfo);
-            Job job = waitForJob(bigQueryClient.create(jobInfo));
-            log.debug("job has finished. %s", job);
-            if (job.getStatus().getError() != null) {
-                throw convertToBigQueryException(job.getStatus().getError());
-            }
-            // add expiration time to the table
-            TableInfo createdTable = bigQueryClient.getTable(destinationTable)
-                    .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(destinationTable.getDataset(), destinationTable.getTable())));
-            long expirationTimeMillis = createdTable.getCreationTime() + viewExpiration.toMillis();
-            Table updatedTable = bigQueryClient.update(createdTable.toBuilder()
-                    .setExpirationTime(expirationTimeMillis)
-                    .build());
-            return updatedTable;
-        }
-
-        private Job waitForJob(Job job)
-        {
-            try {
-                return job.waitFor();
-            }
-            catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new BigQueryException(BaseServiceException.UNKNOWN_CODE, format("Job %s has been interrupted", job.getJobId()), e);
-            }
         }
     }
 }

@@ -15,10 +15,13 @@ package io.trino.operator;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Suppliers;
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
+import com.google.errorprone.annotations.ThreadSafe;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.stats.CounterStat;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.memory.QueryContextVisitor;
@@ -26,16 +29,13 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.OperationTimer.OperationTiming;
+import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
+import jakarta.annotation.Nullable;
 
-import javax.annotation.Nullable;
-import javax.annotation.concurrent.GuardedBy;
-import javax.annotation.concurrent.ThreadSafe;
-
-import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -46,7 +46,6 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.operator.BlockedReason.WAITING_FOR_MEMORY;
 import static io.trino.operator.Operator.NOT_BLOCKED;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
@@ -54,12 +53,12 @@ import static java.lang.Math.max;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
  * Contains information about {@link Operator} execution.
  * <p>
- * Not thread-safe. Only {@link #getNestedOperatorStats()}
- * and revocable-memory-related operations are thread-safe.
+ * Not thread-safe. Only revocable-memory-related operations are thread-safe.
  */
 public class OperatorContext
 {
@@ -71,6 +70,7 @@ public class OperatorContext
 
     private final CounterStat physicalInputDataSize = new CounterStat();
     private final CounterStat physicalInputPositions = new CounterStat();
+    private final AtomicLong physicalInputReadTimeNanos = new AtomicLong();
 
     private final CounterStat internalNetworkInputDataSize = new CounterStat();
     private final CounterStat internalNetworkPositions = new CounterStat();
@@ -87,21 +87,21 @@ public class OperatorContext
     private final AtomicReference<Metrics> metrics = new AtomicReference<>(Metrics.EMPTY);  // this is not incremental, but gets overwritten by the latest value.
     private final AtomicReference<Metrics> connectorMetrics = new AtomicReference<>(Metrics.EMPTY); // this is not incremental, but gets overwritten by the latest value.
 
+    private final AtomicLong writerInputDataSize = new AtomicLong();
     private final AtomicLong physicalWrittenDataSize = new AtomicLong();
 
     private final AtomicReference<SettableFuture<Void>> memoryFuture;
     private final AtomicReference<SettableFuture<Void>> revocableMemoryFuture;
     private final AtomicReference<BlockedMonitor> blockedMonitor = new AtomicReference<>();
+    private final AtomicReference<ListenableFuture<Void>> finishedFuture = new AtomicReference<>();
     private final AtomicLong blockedWallNanos = new AtomicLong();
 
     private final OperationTiming finishTiming = new OperationTiming();
 
     private final OperatorSpillContext spillContext;
     private final AtomicReference<Supplier<? extends OperatorInfo>> infoSupplier = new AtomicReference<>();
-    private final AtomicReference<Supplier<List<OperatorStats>>> nestedOperatorStatsSupplier = new AtomicReference<>();
 
     private final AtomicLong peakUserMemoryReservation = new AtomicLong();
-    private final AtomicLong peakSystemMemoryReservation = new AtomicLong();
     private final AtomicLong peakRevocableMemoryReservation = new AtomicLong();
     private final AtomicLong peakTotalMemoryReservation = new AtomicLong();
 
@@ -157,11 +157,6 @@ public class OperatorContext
         return driverContext.getSession();
     }
 
-    public boolean isDone()
-    {
-        return driverContext.isDone();
-    }
-
     void recordAddInput(OperationTimer operationTimer, Page page)
     {
         operationTimer.recordOperationComplete(addInputTiming);
@@ -177,9 +172,12 @@ public class OperatorContext
      */
     public void recordPhysicalInputWithTiming(long sizeInBytes, long positions, long readNanos)
     {
+        checkArgument(sizeInBytes >= 0, "sizeInBytes is negative (%s)", sizeInBytes);
+        checkArgument(positions >= 0, "positions is negative (%s)", positions);
+        checkArgument(readNanos >= 0, "readNanos is negative (%s)", readNanos);
         physicalInputDataSize.update(sizeInBytes);
         physicalInputPositions.update(positions);
-        addInputTiming.record(readNanos, 0);
+        physicalInputReadTimeNanos.getAndAdd(readNanos);
     }
 
     /**
@@ -188,6 +186,8 @@ public class OperatorContext
      */
     public void recordNetworkInput(long sizeInBytes, long positions)
     {
+        checkArgument(sizeInBytes >= 0, "sizeInBytes is negative (%s)", sizeInBytes);
+        checkArgument(positions >= 0, "positions is negative (%s)", positions);
         internalNetworkInputDataSize.update(sizeInBytes);
         internalNetworkPositions.update(positions);
     }
@@ -198,6 +198,8 @@ public class OperatorContext
      */
     public void recordProcessedInput(long sizeInBytes, long positions)
     {
+        checkArgument(sizeInBytes >= 0, "sizeInBytes is negative (%s)", sizeInBytes);
+        checkArgument(positions >= 0, "positions is negative (%s)", positions);
         inputDataSize.update(sizeInBytes);
         inputPositions.update(positions);
     }
@@ -213,6 +215,8 @@ public class OperatorContext
 
     public void recordOutput(long sizeInBytes, long positions)
     {
+        checkArgument(sizeInBytes >= 0, "sizeInBytes is negative (%s)", sizeInBytes);
+        checkArgument(positions >= 0, "positions is negative (%s)", positions);
         outputDataSize.update(sizeInBytes);
         outputPositions.update(positions);
     }
@@ -235,6 +239,26 @@ public class OperatorContext
     public void setLatestConnectorMetrics(Metrics metrics)
     {
         this.connectorMetrics.set(metrics);
+    }
+
+    public void setPipelineOperatorMetrics(Metrics metrics)
+    {
+        getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
+    }
+
+    Optional<ListenableFuture<Void>> getFinishedFuture()
+    {
+        return Optional.ofNullable(finishedFuture.get());
+    }
+
+    public void setFinishedFuture(ListenableFuture<Void> finishedFuture)
+    {
+        checkState(this.finishedFuture.getAndSet(requireNonNull(finishedFuture, "finishedFuture is null")) == null, "finishedFuture already set");
+    }
+
+    public void recordWriterInputDataSize(long sizeInBytes)
+    {
+        writerInputDataSize.getAndAdd(sizeInBytes);
     }
 
     public void recordPhysicalWrittenData(long sizeInBytes)
@@ -273,21 +297,15 @@ public class OperatorContext
     }
 
     // caller should close this context as it's a new context
-    public LocalMemoryContext newLocalSystemMemoryContext(String allocationTag)
+    public LocalMemoryContext newLocalUserMemoryContext(String allocationTag)
     {
-        return new InternalLocalMemoryContext(operatorMemoryContext.newSystemMemoryContext(allocationTag), memoryFuture, this::updatePeakMemoryReservations, true);
+        return new InternalLocalMemoryContext(operatorMemoryContext.newUserMemoryContext(allocationTag), memoryFuture, this::updatePeakMemoryReservations, true);
     }
 
     // caller shouldn't close this context as it's managed by the OperatorContext
     public LocalMemoryContext localUserMemoryContext()
     {
         return new InternalLocalMemoryContext(operatorMemoryContext.localUserMemoryContext(), memoryFuture, this::updatePeakMemoryReservations, false);
-    }
-
-    // caller shouldn't close this context as it's managed by the OperatorContext
-    public LocalMemoryContext localSystemMemoryContext()
-    {
-        return new InternalLocalMemoryContext(operatorMemoryContext.localSystemMemoryContext(), memoryFuture, this::updatePeakMemoryReservations, false);
     }
 
     // caller shouldn't close this context as it's managed by the OperatorContext
@@ -303,12 +321,6 @@ public class OperatorContext
     }
 
     // caller shouldn't close this context as it's managed by the OperatorContext
-    public AggregatedMemoryContext aggregateSystemMemoryContext()
-    {
-        return new InternalAggregatedMemoryContext(operatorMemoryContext.aggregateSystemMemoryContext(), memoryFuture, this::updatePeakMemoryReservations, false);
-    }
-
-    // caller shouldn't close this context as it's managed by the OperatorContext
     public AggregatedMemoryContext aggregateRevocableMemoryContext()
     {
         return new InternalAggregatedMemoryContext(operatorMemoryContext.aggregateRevocableMemoryContext(), revocableMemoryFuture, this::updatePeakMemoryReservations, false);
@@ -321,12 +333,6 @@ public class OperatorContext
     }
 
     // caller should close this context as it's a new context
-    public AggregatedMemoryContext newAggregateSystemMemoryContext()
-    {
-        return new InternalAggregatedMemoryContext(operatorMemoryContext.newAggregateSystemMemoryContext(), memoryFuture, this::updatePeakMemoryReservations, true);
-    }
-
-    // caller should close this context as it's a new context
     public AggregatedMemoryContext newAggregateRevocableMemoryContext()
     {
         return new InternalAggregatedMemoryContext(operatorMemoryContext.newAggregateRevocableMemoryContext(), revocableMemoryFuture, this::updatePeakMemoryReservations, true);
@@ -336,11 +342,12 @@ public class OperatorContext
     private void updatePeakMemoryReservations()
     {
         long userMemory = operatorMemoryContext.getUserMemory();
-        long systemMemory = operatorMemoryContext.getSystemMemory();
         long revocableMemory = operatorMemoryContext.getRevocableMemory();
-        long totalMemory = userMemory + systemMemory;
+        // TODO on cluster level, "total memory" means "user memory + revocable", and used to include the system memory.
+        //   Here, the total memory used to be user+system, and sans revocable. This apparent inconsistency should be removed.
+        //   Perhaps, we don't need to track "total memory" here.
+        long totalMemory = userMemory;
         peakUserMemoryReservation.accumulateAndGet(userMemory, Math::max);
-        peakSystemMemoryReservation.accumulateAndGet(systemMemory, Math::max);
         peakRevocableMemoryReservation.accumulateAndGet(revocableMemory, Math::max);
         peakTotalMemoryReservation.accumulateAndGet(totalMemory, Math::max);
     }
@@ -383,17 +390,8 @@ public class OperatorContext
             OperatorInfo info = infoSupplier.get();
             this.infoSupplier.set(info == null ? null : Suppliers.ofInstance(info));
         }
-        Supplier<List<OperatorStats>> nestedOperatorStatsSupplier = this.nestedOperatorStatsSupplier.get();
-        if (nestedOperatorStatsSupplier != null) {
-            List<OperatorStats> nestedStats = nestedOperatorStatsSupplier.get();
-            this.nestedOperatorStatsSupplier.set(nestedStats == null ? null : Suppliers.ofInstance(ImmutableList.copyOf(nestedStats)));
-        }
 
         operatorMemoryContext.close();
-
-        if (operatorMemoryContext.getSystemMemory() != 0) {
-            throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Operator %s has non-zero system memory (%d bytes) after destroy()", this, operatorMemoryContext.getSystemMemory()));
-        }
 
         if (operatorMemoryContext.getUserMemory() != 0) {
             throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Operator %s has non-zero user memory (%d bytes) after destroy()", this, operatorMemoryContext.getUserMemory()));
@@ -407,11 +405,6 @@ public class OperatorContext
     public SpillContext getSpillContext()
     {
         return spillContext;
-    }
-
-    public void moreMemoryAvailable()
-    {
-        memoryFuture.get().set(null);
     }
 
     public synchronized boolean isMemoryRevokingRequested()
@@ -477,12 +470,6 @@ public class OperatorContext
         this.infoSupplier.set(infoSupplier);
     }
 
-    public void setNestedOperatorStatsSupplier(Supplier<List<OperatorStats>> nestedOperatorStatsSupplier)
-    {
-        requireNonNull(nestedOperatorStatsSupplier, "nestedOperatorStatsSupplier is null");
-        this.nestedOperatorStatsSupplier.set(nestedOperatorStatsSupplier);
-    }
-
     public CounterStat getInputDataSize()
     {
         return inputDataSize;
@@ -503,6 +490,11 @@ public class OperatorContext
         return outputPositions;
     }
 
+    public long getWriterInputDataSize()
+    {
+        return writerInputDataSize.get();
+    }
+
     public long getPhysicalWrittenDataSize()
     {
         return physicalWrittenDataSize.get();
@@ -514,12 +506,13 @@ public class OperatorContext
         return format("%s-%s", operatorType, planNodeId);
     }
 
-    public List<OperatorStats> getNestedOperatorStats()
+    public static Metrics getOperatorMetrics(Metrics operatorMetrics, long inputPositions, double cpuTimeSeconds, double wallTimeSeconds, double blockedWallSeconds)
     {
-        Supplier<List<OperatorStats>> nestedOperatorStatsSupplier = this.nestedOperatorStatsSupplier.get();
-        return Optional.ofNullable(nestedOperatorStatsSupplier)
-                .map(Supplier::get)
-                .orElseGet(() -> ImmutableList.of(getOperatorStats()));
+        return operatorMetrics.mergeWith(new Metrics(ImmutableMap.of(
+                "Input rows distribution", TDigestHistogram.fromValue(inputPositions),
+                "CPU time distribution (s)", TDigestHistogram.fromValue(cpuTimeSeconds),
+                "Scheduled time distribution (s)", TDigestHistogram.fromValue(wallTimeSeconds),
+                "Blocked time distribution (s)", TDigestHistogram.fromValue(blockedWallSeconds))));
     }
 
     public <C, R> R accept(QueryContextVisitor<C, R> visitor, C context)
@@ -527,7 +520,7 @@ public class OperatorContext
         return visitor.visitOperatorContext(this, context);
     }
 
-    private OperatorStats getOperatorStats()
+    public OperatorStats getOperatorStats()
     {
         Supplier<? extends OperatorInfo> infoSupplier = this.infoSupplier.get();
         OperatorInfo info = Optional.ofNullable(infoSupplier).map(Supplier::get).orElse(null);
@@ -546,26 +539,33 @@ public class OperatorContext
                 addInputTiming.getCalls(),
                 new Duration(addInputTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 new Duration(addInputTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                succinctBytes(physicalInputDataSize.getTotalCount()),
+                DataSize.ofBytes(physicalInputDataSize.getTotalCount()),
                 physicalInputPositions.getTotalCount(),
-                succinctBytes(internalNetworkInputDataSize.getTotalCount()),
+                new Duration(physicalInputReadTimeNanos.get(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                DataSize.ofBytes(internalNetworkInputDataSize.getTotalCount()),
                 internalNetworkPositions.getTotalCount(),
-                succinctBytes(physicalInputDataSize.getTotalCount() + internalNetworkInputDataSize.getTotalCount()),
-                succinctBytes(inputDataSize.getTotalCount()),
+                DataSize.ofBytes(physicalInputDataSize.getTotalCount() + internalNetworkInputDataSize.getTotalCount()),
+                DataSize.ofBytes(inputDataSize.getTotalCount()),
                 inputPositionsCount,
                 (double) inputPositionsCount * inputPositionsCount,
 
                 getOutputTiming.getCalls(),
                 new Duration(getOutputTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 new Duration(getOutputTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                succinctBytes(outputDataSize.getTotalCount()),
+                DataSize.ofBytes(outputDataSize.getTotalCount()),
                 outputPositions.getTotalCount(),
 
                 dynamicFilterSplitsProcessed.get(),
-                metrics.get(),
+                getOperatorMetrics(
+                        metrics.get(),
+                        inputPositionsCount,
+                        new Duration(addInputTiming.getCpuNanos() + getOutputTiming.getCpuNanos() + finishTiming.getCpuNanos(), NANOSECONDS).convertTo(SECONDS).getValue(),
+                        new Duration(addInputTiming.getWallNanos() + getOutputTiming.getWallNanos() + finishTiming.getWallNanos(), NANOSECONDS).convertTo(SECONDS).getValue(),
+                        new Duration(blockedWallNanos.get(), NANOSECONDS).convertTo(SECONDS).getValue()),
                 connectorMetrics.get(),
+                Metrics.EMPTY, // will be filled in when aggregating at pipeline level
 
-                succinctBytes(physicalWrittenDataSize.get()),
+                DataSize.ofBytes(physicalWrittenDataSize.get()),
 
                 new Duration(blockedWallNanos.get(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
 
@@ -573,16 +573,14 @@ public class OperatorContext
                 new Duration(finishTiming.getWallNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 new Duration(finishTiming.getCpuNanos(), NANOSECONDS).convertToMostSuccinctTimeUnit(),
 
-                succinctBytes(operatorMemoryContext.getUserMemory()),
-                succinctBytes(getReservedRevocableBytes()),
-                succinctBytes(operatorMemoryContext.getSystemMemory()),
+                DataSize.ofBytes(operatorMemoryContext.getUserMemory()),
+                DataSize.ofBytes(getReservedRevocableBytes()),
 
-                succinctBytes(peakUserMemoryReservation.get()),
-                succinctBytes(peakSystemMemoryReservation.get()),
-                succinctBytes(peakRevocableMemoryReservation.get()),
-                succinctBytes(peakTotalMemoryReservation.get()),
+                DataSize.ofBytes(peakUserMemoryReservation.get()),
+                DataSize.ofBytes(peakRevocableMemoryReservation.get()),
+                DataSize.ofBytes(peakTotalMemoryReservation.get()),
 
-                succinctBytes(spillContext.getSpilledBytes()),
+                DataSize.ofBytes(spillContext.getSpilledBytes()),
 
                 memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
                 info);

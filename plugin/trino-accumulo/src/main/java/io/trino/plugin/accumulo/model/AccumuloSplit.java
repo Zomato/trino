@@ -17,27 +17,36 @@ import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.SizeOf;
 import io.trino.spi.HostAddress;
 import io.trino.spi.connector.ConnectorSplit;
 import org.apache.accumulo.core.data.Range;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.airlift.slice.SizeOf.estimatedSizeOf;
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.joining;
 
 public class AccumuloSplit
         implements ConnectorSplit
 {
+    private static final int INSTANCE_SIZE = instanceSize(AccumuloSplit.class);
+
     private final Optional<String> hostPort;
     private final List<HostAddress> addresses;
-    private final List<WrappedRange> ranges;
+    private final List<SerializedRange> ranges;
 
     @JsonCreator
     public AccumuloSplit(
-            @JsonProperty("ranges") List<WrappedRange> ranges,
+            @JsonProperty("ranges") List<SerializedRange> ranges,
             @JsonProperty("hostPort") Optional<String> hostPort)
     {
         this.hostPort = requireNonNull(hostPort, "hostPort is null");
@@ -59,7 +68,7 @@ public class AccumuloSplit
     }
 
     @JsonProperty("ranges")
-    public List<WrappedRange> getWrappedRanges()
+    public List<SerializedRange> getSerializedRanges()
     {
         return ranges;
     }
@@ -67,13 +76,7 @@ public class AccumuloSplit
     @JsonIgnore
     public List<Range> getRanges()
     {
-        return ranges.stream().map(WrappedRange::getRange).collect(Collectors.toList());
-    }
-
-    @Override
-    public boolean isRemotelyAccessible()
-    {
-        return true;
+        return ranges.stream().map(SerializedRange::deserialize).collect(Collectors.toList());
     }
 
     @Override
@@ -83,9 +86,18 @@ public class AccumuloSplit
     }
 
     @Override
-    public Object getInfo()
+    public Map<String, String> getSplitInfo()
     {
-        return this;
+        return ImmutableMap.of("addresses", addresses.stream().map(HostAddress::toString).collect(joining(",")), "numRanges", String.valueOf(ranges.size()));
+    }
+
+    @Override
+    public long getRetainedSizeInBytes()
+    {
+        return INSTANCE_SIZE
+                + sizeOf(hostPort, SizeOf::estimatedSizeOf)
+                + estimatedSizeOf(addresses, HostAddress::getRetainedSizeInBytes)
+                + estimatedSizeOf(ranges, SerializedRange::getRetainedSizeInBytes);
     }
 
     @Override

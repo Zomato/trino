@@ -15,17 +15,16 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.client.NodeVersion;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.execution.warnings.WarningCollector;
-import io.trino.metadata.Catalog;
-import io.trino.metadata.CatalogManager;
 import io.trino.metadata.Metadata;
-import io.trino.metadata.TestingFunctionResolution;
+import io.trino.metadata.SessionPropertyManager;
 import io.trino.security.AccessControl;
-import io.trino.security.AllowAllAccessControl;
 import io.trino.spi.TrinoException;
 import io.trino.spi.resourcegroups.ResourceGroupId;
-import io.trino.spi.session.PropertyMetadata;
-import io.trino.sql.analyzer.FeaturesConfig;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.tree.Expression;
 import io.trino.sql.tree.FunctionCall;
 import io.trino.sql.tree.LongLiteral;
@@ -33,9 +32,14 @@ import io.trino.sql.tree.Parameter;
 import io.trino.sql.tree.QualifiedName;
 import io.trino.sql.tree.SetSession;
 import io.trino.sql.tree.StringLiteral;
+import io.trino.testing.QueryRunner;
+import io.trino.testing.StandaloneQueryRunner;
 import io.trino.transaction.TransactionManager;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
 import java.util.List;
@@ -46,23 +50,25 @@ import java.util.concurrent.ExecutorService;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.SessionTestUtils.TEST_SESSION;
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static io.trino.spi.session.PropertyMetadata.enumProperty;
 import static io.trino.spi.session.PropertyMetadata.integerProperty;
 import static io.trino.spi.session.PropertyMetadata.stringProperty;
-import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.testing.TestingSession.createBogusTestingCatalog;
-import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.testing.TestingSession.testSession;
 import static java.lang.String.format;
 import static java.util.Collections.emptyList;
 import static java.util.concurrent.Executors.newCachedThreadPool;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertEquals;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestSetSessionTask
 {
-    private static final String CATALOG_NAME = "foo";
+    private static final String CATALOG_NAME = "my_catalog";
     private static final String MUST_BE_POSITIVE = "property must be positive";
 
     private enum Size
@@ -72,48 +78,45 @@ public class TestSetSessionTask
         LARGE,
     }
 
-    private final TransactionManager transactionManager;
-    private final AccessControl accessControl;
-    private final Metadata metadata;
+    private QueryRunner queryRunner;
+    private TransactionManager transactionManager;
+    private AccessControl accessControl;
+    private Metadata metadata;
+    private PlannerContext plannerContext;
+    private SessionPropertyManager sessionPropertyManager;
+    private ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
 
-    public TestSetSessionTask()
+    @BeforeAll
+    public void setUp()
     {
-        CatalogManager catalogManager = new CatalogManager();
-        transactionManager = createTestTransactionManager(catalogManager);
-        accessControl = new AllowAllAccessControl();
+        queryRunner = new StandaloneQueryRunner(TEST_SESSION);
+        queryRunner.installPlugin(new MockConnectorPlugin(
+                MockConnectorFactory.builder()
+                        .withSessionProperty(stringProperty(
+                                "bar",
+                                "test property",
+                                null,
+                                false))
+                        .withSessionProperty(integerProperty(
+                                "positive_property",
+                                "property that should be positive",
+                                null,
+                                TestSetSessionTask::validatePositive,
+                                false))
+                        .withSessionProperty(enumProperty(
+                                "size_property",
+                                "size enum property",
+                                Size.class,
+                                null,
+                                false))
+                        .build()));
+        queryRunner.createCatalog(CATALOG_NAME, "mock", ImmutableMap.of());
 
-        metadata = createTestMetadataManager(transactionManager, new FeaturesConfig());
-
-        metadata.getSessionPropertyManager().addSystemSessionProperty(stringProperty(
-                CATALOG_NAME,
-                "test property",
-                null,
-                false));
-
-        Catalog bogusTestingCatalog = createBogusTestingCatalog(CATALOG_NAME);
-
-        List<PropertyMetadata<?>> sessionProperties = ImmutableList.of(
-                stringProperty(
-                        "bar",
-                        "test property",
-                        null,
-                        false),
-                integerProperty(
-                        "positive_property",
-                        "property that should be positive",
-                        null,
-                        TestSetSessionTask::validatePositive,
-                        false),
-                enumProperty(
-                        "size_property",
-                        "size enum property",
-                        Size.class,
-                        null,
-                        false));
-
-        metadata.getSessionPropertyManager().addConnectorSessionProperties(bogusTestingCatalog.getConnectorCatalogName(), sessionProperties);
-
-        catalogManager.registerCatalog(bogusTestingCatalog);
+        transactionManager = queryRunner.getTransactionManager();
+        accessControl = queryRunner.getAccessControl();
+        metadata = queryRunner.getPlannerContext().getMetadata();
+        plannerContext = queryRunner.getPlannerContext();
+        sessionPropertyManager = queryRunner.getSessionPropertyManager();
     }
 
     private static void validatePositive(Object value)
@@ -124,25 +127,29 @@ public class TestSetSessionTask
         }
     }
 
-    private ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
-
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
     {
+        queryRunner.close();
+        queryRunner = null;
         executor.shutdownNow();
         executor = null;
+        transactionManager = null;
+        accessControl = null;
+        metadata = null;
+        plannerContext = null;
+        sessionPropertyManager = null;
     }
 
     @Test
     public void testSetSession()
     {
         testSetSession("bar", new StringLiteral("baz"), "baz");
-        testSetSession("bar",
-                new TestingFunctionResolution(transactionManager, metadata)
-                        .functionCallBuilder(QualifiedName.of("concat"))
-                        .addArgument(VARCHAR, new StringLiteral("ban"))
-                        .addArgument(VARCHAR, new StringLiteral("ana"))
-                        .build(),
+        testSetSession(
+                "bar",
+                new FunctionCall(QualifiedName.of("concat"), ImmutableList.of(
+                        new StringLiteral("ban"),
+                        new StringLiteral("ana"))),
                 "banana");
     }
 
@@ -169,11 +176,10 @@ public class TestSetSessionTask
     @Test
     public void testSetSessionWithParameters()
     {
-        FunctionCall functionCall = new TestingFunctionResolution(transactionManager, metadata)
-                .functionCallBuilder(QualifiedName.of("concat"))
-                .addArgument(VARCHAR, new StringLiteral("ban"))
-                .addArgument(VARCHAR, new Parameter(0))
-                .build();
+        FunctionCall functionCall = new FunctionCall(QualifiedName.of("concat"), ImmutableList.of(
+                        new StringLiteral("ban"),
+                        new Parameter(0)));
+
         testSetSessionWithParameters("bar", functionCall, "banana", ImmutableList.of(new StringLiteral("ana")));
     }
 
@@ -186,9 +192,10 @@ public class TestSetSessionTask
     {
         QualifiedName qualifiedPropName = QualifiedName.of(CATALOG_NAME, property);
         QueryStateMachine stateMachine = QueryStateMachine.begin(
+                Optional.empty(),
                 format("set %s = 'old_value'", qualifiedPropName),
                 Optional.empty(),
-                TEST_SESSION,
+                testSession(),
                 URI.create("fake://uri"),
                 new ResourceGroupId("test"),
                 false,
@@ -197,10 +204,13 @@ public class TestSetSessionTask
                 executor,
                 metadata,
                 WarningCollector.NOOP,
-                Optional.empty());
-        getFutureValue(new SetSessionTask().execute(new SetSession(qualifiedPropName, expression), transactionManager, metadata, accessControl, stateMachine, parameters, WarningCollector.NOOP));
+                createPlanOptimizersStatsCollector(),
+                Optional.empty(),
+                true,
+                new NodeVersion("test"));
+        getFutureValue(new SetSessionTask(plannerContext, accessControl, sessionPropertyManager).execute(new SetSession(qualifiedPropName, expression), stateMachine, parameters, WarningCollector.NOOP));
 
         Map<String, String> sessionProperties = stateMachine.getSetSessionProperties();
-        assertEquals(sessionProperties, ImmutableMap.of(qualifiedPropName.toString(), expectedValue));
+        assertThat(sessionProperties).isEqualTo(ImmutableMap.of(qualifiedPropName.toString(), expectedValue));
     }
 }

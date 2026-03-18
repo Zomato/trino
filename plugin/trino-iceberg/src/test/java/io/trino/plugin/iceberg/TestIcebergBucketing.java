@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.primitives.Primitives;
+import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.type.Decimals;
@@ -29,8 +30,9 @@ import org.apache.iceberg.types.Types.BooleanType;
 import org.apache.iceberg.types.Types.DecimalType;
 import org.apache.iceberg.types.Types.DoubleType;
 import org.apache.iceberg.types.Types.FloatType;
-import org.testng.annotations.DataProvider;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
@@ -45,12 +47,9 @@ import java.util.function.Function;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
-import static io.trino.plugin.iceberg.PartitionTransforms.getBucketTransform;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
-import static io.trino.spi.type.Decimals.isLongDecimal;
-import static io.trino.spi.type.Decimals.isShortDecimal;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeType.TIME_MICROS;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
@@ -71,9 +70,8 @@ import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.time.ZoneOffset.UTC;
 import static org.apache.iceberg.types.Type.TypeID.DECIMAL;
-import static org.assertj.core.api.AssertionsForClassTypes.assertThatThrownBy;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestIcebergBucketing
 {
@@ -119,14 +117,8 @@ public class TestIcebergBucketing
         assertBucketAndHashEquals("string", "test string", 671244848);
         assertBucketAndHashEquals("string", "Trino rocks", 2131833594);
         assertBucketAndHashEquals("string", "\u5f3a\u5927\u7684Trino\u5f15\u64ce", 822296301); // 3-byte UTF-8 sequences (in Basic Plane, i.e. Plane 0)
-        // TODO https://github.com/apache/iceberg/issues/2837: Iceberg value is incorrect
-        assertThatThrownBy(() -> assertBucketAndHashEquals("string", "\uD83D\uDCB0", 661122892)) // 4-byte UTF-8 codepoint (non-BMP)
-                .isInstanceOf(AssertionError.class)
-                .hasMessage("icebergType=string, bucketCount=2147483647, icebergBucket=468848164, trinoBucket=661122892; expected [468848164] but found [661122892]");
-        // TODO https://github.com/apache/iceberg/issues/2837: Iceberg value is incorrect
-        assertThatThrownBy(() -> assertBucketAndHashEquals("string", "\uD843\uDFFC\uD843\uDFFD\uD843\uDFFE\uD843\uDFFF", 2094039023)) // 4 code points: 20FFC - 20FFF. 4-byte UTF-8 sequences in Supplementary Plane 2
-                .isInstanceOf(AssertionError.class)
-                .hasMessage("icebergType=string, bucketCount=2147483647, icebergBucket=775615312, trinoBucket=2094039023; expected [775615312] but found [2094039023]");
+        assertBucketAndHashEquals("string", "\uD83D\uDCB0", 661122892); // 4-byte UTF-8 codepoint (non-BMP)
+        assertBucketAndHashEquals("string", "\uD843\uDFFC\uD843\uDFFD\uD843\uDFFE\uD843\uDFFF", 2094039023); // 4 code points: 20FFC - 20FFF. 4-byte UTF-8 sequences in Supplementary Plane 2
 
         assertBucketAndHashEquals("binary", null, null);
         assertBucketAndHashEquals("binary", ByteBuffer.wrap(new byte[] {}), 0);
@@ -196,18 +188,18 @@ public class TestIcebergBucketing
         assertBucketAndHashEquals("binary", ByteBuffer.wrap(new byte[] {0x00, 0x01, 0x02, 0x03}), -188683207 & Integer.MAX_VALUE);
     }
 
-    @Test(dataProvider = "unsupportedBucketingTypes")
+    @ParameterizedTest
+    @MethodSource("unsupportedBucketingTypes")
     public void testUnsupportedTypes(Type type)
     {
         assertThatThrownBy(() -> computeIcebergBucket(type, null, 1))
-                .hasMessage(format("Cannot bucket by type: %s", type));
+                .hasMessage("Cannot bucket by type: %s", type);
 
         assertThatThrownBy(() -> computeTrinoBucket(type, null, 1))
-                .hasMessage(format("Unsupported type for 'bucket': %s", toTrinoType(type, TYPE_MANAGER)));
+                .hasMessage("Unsupported type for 'bucket': %s", toTrinoType(type, TYPE_MANAGER));
     }
 
-    @DataProvider
-    public Object[][] unsupportedBucketingTypes()
+    public static Object[][] unsupportedBucketingTypes()
     {
         return new Object[][] {
                 {BooleanType.get()},
@@ -246,10 +238,9 @@ public class TestIcebergBucketing
         Integer icebergBucket = computeIcebergBucket(icebergType, icebergValue, bucketCount);
         Integer trinoBucket = computeTrinoBucket(icebergType, icebergValue, bucketCount);
 
-        assertEquals(
-                trinoBucket,
-                icebergBucket,
-                format("icebergType=%s, bucketCount=%s, icebergBucket=%d, trinoBucket=%d;", icebergType, bucketCount, icebergBucket, trinoBucket));
+        assertThat(trinoBucket)
+                .describedAs(format("icebergType=%s, bucketCount=%s, icebergBucket=%d, trinoBucket=%d;", icebergType, bucketCount, icebergBucket, trinoBucket))
+                .isEqualTo(icebergBucket);
     }
 
     private void assertHashEquals(Type icebergType, Object icebergValue, Integer expectedHash)
@@ -261,29 +252,27 @@ public class TestIcebergBucketing
         Integer trinoBucketHash = computeTrinoBucket(icebergType, icebergValue, Integer.MAX_VALUE);
 
         // Ensure hash is stable and does not change
-        assertEquals(
-                icebergBucketHash,
-                expectedHash,
-                format("expected Iceberg %s(%s) bucket with %sd buckets to be %d, got %d", icebergType, icebergValue, Integer.MAX_VALUE, expectedHash, icebergBucketHash));
+        assertThat(icebergBucketHash)
+                .describedAs(format("expected Iceberg %s(%s) bucket with %sd buckets to be %d, got %d", icebergType, icebergValue, Integer.MAX_VALUE, expectedHash, icebergBucketHash))
+                .isEqualTo(expectedHash);
 
         // Ensure hash is stable and does not change
-        assertEquals(
-                trinoBucketHash,
-                expectedHash,
-                format("expected Trino %s(%s) bucket with %sd buckets to be %d, got %d", icebergType, icebergValue, Integer.MAX_VALUE, expectedHash, trinoBucketHash));
+        assertThat(trinoBucketHash)
+                .describedAs(format("expected Trino %s(%s) bucket with %sd buckets to be %d, got %d", icebergType, icebergValue, Integer.MAX_VALUE, expectedHash, trinoBucketHash))
+                .isEqualTo(expectedHash);
     }
 
     private Integer computeIcebergBucket(Type type, Object icebergValue, int bucketCount)
     {
-        Transform<Object, Integer> bucketTransform = Transforms.bucket(type, bucketCount);
-        assertTrue(bucketTransform.canTransform(type), format("bucket function %s is not able to transform type %s", bucketTransform, type));
-        return bucketTransform.apply(icebergValue);
+        Transform<Object, Integer> bucketTransform = Transforms.bucket(bucketCount);
+        return bucketTransform.bind(type).apply(icebergValue);
     }
 
     private Integer computeTrinoBucket(Type icebergType, Object icebergValue, int bucketCount)
     {
         io.trino.spi.type.Type trinoType = toTrinoType(icebergType, TYPE_MANAGER);
-        Function<Block, Block> bucketTransform = getBucketTransform(trinoType, bucketCount);
+        ColumnTransform transform = PartitionTransforms.bucket(trinoType, bucketCount);
+        Function<Block, Block> blockTransform = transform.blockTransform();
 
         BlockBuilder blockBuilder = trinoType.createBlockBuilder(null, 1);
 
@@ -292,9 +281,15 @@ public class TestIcebergBucketing
         writeNativeValue(trinoType, blockBuilder, trinoValue);
         Block block = blockBuilder.build();
 
-        Block bucketBlock = bucketTransform.apply(block);
+        Block bucketBlock = blockTransform.apply(block);
         verify(bucketBlock.getPositionCount() == 1);
-        return bucketBlock.isNull(0) ? null : bucketBlock.getInt(0, 0);
+        Integer trinoBucketWithBlock = bucketBlock.isNull(0) ? null : INTEGER.getInt(bucketBlock, 0);
+
+        Long trinoBucketWithValue = (Long) transform.valueTransform().apply(block, 0);
+        Integer trinoBucketWithValueAsInteger = trinoBucketWithValue == null ? null : toIntExact(trinoBucketWithValue);
+        assertThat(trinoBucketWithValueAsInteger).isEqualTo(trinoBucketWithBlock);
+
+        return trinoBucketWithBlock;
     }
 
     private static Object toTrinoValue(Type icebergType, Object icebergValue)
@@ -314,12 +309,11 @@ public class TestIcebergBucketing
             return (long) icebergValue;
         }
 
-        if (isShortDecimal(trinoType)) {
-            return Decimals.encodeShortScaledValue((BigDecimal) icebergValue, ((io.trino.spi.type.DecimalType) trinoType).getScale());
-        }
-
-        if (isLongDecimal(trinoType)) {
-            return Decimals.encodeScaledValue((BigDecimal) icebergValue, ((io.trino.spi.type.DecimalType) trinoType).getScale());
+        if (trinoType instanceof io.trino.spi.type.DecimalType trinoDecimalType) {
+            if (trinoDecimalType.isShort()) {
+                return Decimals.encodeShortScaledValue((BigDecimal) icebergValue, trinoDecimalType.getScale());
+            }
+            return Decimals.encodeScaledValue((BigDecimal) icebergValue, trinoDecimalType.getScale());
         }
 
         if (trinoType == VARCHAR) {

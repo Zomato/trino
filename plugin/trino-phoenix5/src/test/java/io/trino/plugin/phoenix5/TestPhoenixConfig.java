@@ -13,8 +13,9 @@
  */
 package io.trino.plugin.phoenix5;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -32,7 +33,9 @@ public class TestPhoenixConfig
     {
         assertRecordedDefaults(recordDefaults(PhoenixConfig.class)
                 .setConnectionUrl(null)
-                .setResourceConfigFiles(""));
+                .setResourceConfigFiles(ImmutableList.of())
+                .setMaxScansPerSplit(20)
+                .setReuseConnection(true));
     }
 
     @Test
@@ -41,14 +44,18 @@ public class TestPhoenixConfig
     {
         Path configFile = Files.createTempFile(null, null);
 
-        Map<String, String> properties = new ImmutableMap.Builder<String, String>()
+        Map<String, String> properties = ImmutableMap.<String, String>builder()
                 .put("phoenix.connection-url", "jdbc:phoenix:localhost:2181:/hbase")
                 .put("phoenix.config.resources", configFile.toString())
-                .build();
+                .put("phoenix.max-scans-per-split", "1")
+                .put("query.reuse-connection", "false")
+                .buildOrThrow();
 
         PhoenixConfig expected = new PhoenixConfig()
                 .setConnectionUrl("jdbc:phoenix:localhost:2181:/hbase")
-                .setResourceConfigFiles(configFile.toString());
+                .setResourceConfigFiles(ImmutableList.of(configFile.toString()))
+                .setMaxScansPerSplit(1)
+                .setReuseConnection(false);
 
         assertFullMapping(properties, expected);
     }

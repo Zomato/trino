@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.discovery.client.ServiceDescriptor;
 import io.airlift.discovery.client.ServiceSelector;
 import io.airlift.http.client.HttpClient;
@@ -26,13 +27,15 @@ import io.airlift.http.client.testing.TestingResponse;
 import io.airlift.node.NodeConfig;
 import io.airlift.node.NodeInfo;
 import io.trino.client.NodeVersion;
-import io.trino.connector.CatalogName;
+import io.trino.connector.CatalogManagerConfig;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.failuredetector.NoOpFailureDetector;
 import io.trino.server.InternalCommunicationConfig;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
-
-import javax.annotation.concurrent.GuardedBy;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 
 import java.net.URI;
 import java.util.List;
@@ -48,11 +51,11 @@ import static io.airlift.testing.Assertions.assertEqualsIgnoreOrder;
 import static io.trino.metadata.NodeState.ACTIVE;
 import static io.trino.metadata.NodeState.INACTIVE;
 import static java.nio.charset.StandardCharsets.UTF_8;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertNotSame;
-import static org.testng.Assert.assertTrue;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_METHOD)
 public class TestDiscoveryNodeManager
 {
     private final NodeInfo nodeInfo = new NodeInfo("test");
@@ -65,7 +68,7 @@ public class TestDiscoveryNodeManager
     private final TrinoNodeServiceSelector selector = new TrinoNodeServiceSelector();
     private HttpClient testHttpClient;
 
-    @BeforeMethod
+    @BeforeEach
     public void setup()
     {
         testHttpClient = new TestingHttpClient(input -> new TestingResponse(OK, ArrayListMultimap.create(), ACTIVE.name().getBytes(UTF_8)));
@@ -86,23 +89,37 @@ public class TestDiscoveryNodeManager
         selector.announceNodes(activeNodes, inactiveNodes);
     }
 
+    @AfterEach
+    public void tearDown()
+    {
+        testHttpClient.close();
+        testHttpClient = null;
+    }
+
     @Test
     public void testGetAllNodes()
     {
-        DiscoveryNodeManager manager = new DiscoveryNodeManager(selector, nodeInfo, new NoOpFailureDetector(), expectedVersion, testHttpClient, internalCommunicationConfig);
+        DiscoveryNodeManager manager = new DiscoveryNodeManager(
+                selector,
+                nodeInfo,
+                new NoOpFailureDetector(),
+                expectedVersion,
+                testHttpClient,
+                internalCommunicationConfig,
+                new CatalogManagerConfig());
         try {
             AllNodes allNodes = manager.getAllNodes();
 
-            Set<InternalNode> connectorNodes = manager.getActiveConnectorNodes(new CatalogName("system"));
-            assertEquals(connectorNodes.size(), 4);
-            assertTrue(connectorNodes.stream().anyMatch(InternalNode::isCoordinator));
+            Set<InternalNode> connectorNodes = manager.getActiveCatalogNodes(GlobalSystemConnector.CATALOG_HANDLE);
+            assertThat(connectorNodes.size()).isEqualTo(4);
+            assertThat(connectorNodes.stream().anyMatch(InternalNode::isCoordinator)).isTrue();
 
             Set<InternalNode> activeNodes = allNodes.getActiveNodes();
             assertEqualsIgnoreOrder(activeNodes, this.activeNodes);
 
             for (InternalNode actual : activeNodes) {
                 for (InternalNode expected : this.activeNodes) {
-                    assertNotSame(actual, expected);
+                    assertThat(actual).isNotSameAs(expected);
                 }
             }
 
@@ -113,7 +130,7 @@ public class TestDiscoveryNodeManager
 
             for (InternalNode actual : inactiveNodes) {
                 for (InternalNode expected : this.inactiveNodes) {
-                    assertNotSame(actual, expected);
+                    assertThat(actual).isNotSameAs(expected);
                 }
             }
 
@@ -131,9 +148,16 @@ public class TestDiscoveryNodeManager
                 .setEnvironment("test")
                 .setNodeId(currentNode.getNodeIdentifier()));
 
-        DiscoveryNodeManager manager = new DiscoveryNodeManager(selector, nodeInfo, new NoOpFailureDetector(), expectedVersion, testHttpClient, internalCommunicationConfig);
+        DiscoveryNodeManager manager = new DiscoveryNodeManager(
+                selector,
+                nodeInfo,
+                new NoOpFailureDetector(),
+                expectedVersion,
+                testHttpClient,
+                internalCommunicationConfig,
+                new CatalogManagerConfig());
         try {
-            assertEquals(manager.getCurrentNode(), currentNode);
+            assertThat(manager.getCurrentNode()).isEqualTo(currentNode);
         }
         finally {
             manager.stop();
@@ -143,9 +167,16 @@ public class TestDiscoveryNodeManager
     @Test
     public void testGetCoordinators()
     {
-        DiscoveryNodeManager manager = new DiscoveryNodeManager(selector, nodeInfo, new NoOpFailureDetector(), expectedVersion, testHttpClient, internalCommunicationConfig);
+        DiscoveryNodeManager manager = new DiscoveryNodeManager(
+                selector,
+                nodeInfo,
+                new NoOpFailureDetector(),
+                expectedVersion,
+                testHttpClient,
+                internalCommunicationConfig,
+                new CatalogManagerConfig());
         try {
-            assertEquals(manager.getCoordinators(), ImmutableSet.of(coordinator));
+            assertThat(manager.getCoordinators()).isEqualTo(ImmutableSet.of(coordinator));
         }
         finally {
             manager.stop();
@@ -153,35 +184,52 @@ public class TestDiscoveryNodeManager
     }
 
     @SuppressWarnings("ResultOfObjectAllocationIgnored")
-    @Test(expectedExceptions = IllegalStateException.class, expectedExceptionsMessageRegExp = ".* current node not returned .*")
+    @Test
     public void testGetCurrentNodeRequired()
     {
-        new DiscoveryNodeManager(selector, new NodeInfo("test"), new NoOpFailureDetector(), expectedVersion, testHttpClient, internalCommunicationConfig);
+        assertThatThrownBy(() -> new DiscoveryNodeManager(
+                selector,
+                new NodeInfo("test"),
+                new NoOpFailureDetector(),
+                expectedVersion,
+                testHttpClient,
+                internalCommunicationConfig,
+                new CatalogManagerConfig()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("current node not returned");
     }
 
-    @Test(timeOut = 60000)
+    @Test
+    @Timeout(60)
     public void testNodeChangeListener()
             throws Exception
     {
-        DiscoveryNodeManager manager = new DiscoveryNodeManager(selector, nodeInfo, new NoOpFailureDetector(), expectedVersion, testHttpClient, internalCommunicationConfig);
+        DiscoveryNodeManager manager = new DiscoveryNodeManager(
+                selector,
+                nodeInfo,
+                new NoOpFailureDetector(),
+                expectedVersion,
+                testHttpClient,
+                internalCommunicationConfig,
+                new CatalogManagerConfig());
         try {
             manager.startPollingNodeStates();
 
             BlockingQueue<AllNodes> notifications = new ArrayBlockingQueue<>(100);
             manager.addNodeChangeListener(notifications::add);
             AllNodes allNodes = notifications.take();
-            assertEquals(allNodes.getActiveNodes(), activeNodes);
-            assertEquals(allNodes.getInactiveNodes(), inactiveNodes);
+            assertThat(allNodes.getActiveNodes()).isEqualTo(activeNodes);
+            assertThat(allNodes.getInactiveNodes()).isEqualTo(inactiveNodes);
 
             selector.announceNodes(ImmutableSet.of(currentNode), ImmutableSet.of(coordinator));
             allNodes = notifications.take();
-            assertEquals(allNodes.getActiveNodes(), ImmutableSet.of(currentNode, coordinator));
-            assertEquals(allNodes.getActiveCoordinators(), ImmutableSet.of(coordinator));
+            assertThat(allNodes.getActiveNodes()).isEqualTo(ImmutableSet.of(currentNode, coordinator));
+            assertThat(allNodes.getActiveCoordinators()).isEqualTo(ImmutableSet.of(coordinator));
 
             selector.announceNodes(activeNodes, inactiveNodes);
             allNodes = notifications.take();
-            assertEquals(allNodes.getActiveNodes(), activeNodes);
-            assertEquals(allNodes.getInactiveNodes(), inactiveNodes);
+            assertThat(allNodes.getActiveNodes()).isEqualTo(activeNodes);
+            assertThat(allNodes.getInactiveNodes()).isEqualTo(inactiveNodes);
         }
         finally {
             manager.stop();

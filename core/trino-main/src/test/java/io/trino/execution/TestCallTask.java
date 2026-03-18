@@ -15,11 +15,15 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import io.trino.Session;
-import io.trino.connector.CatalogName;
+import io.airlift.configuration.secrets.SecretsResolver;
+import io.trino.client.NodeVersion;
+import io.trino.connector.CatalogServiceProvider;
+import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.execution.warnings.WarningCollector;
-import io.trino.metadata.CatalogManager;
-import io.trino.metadata.MetadataManager;
+import io.trino.metadata.CatalogProcedures;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.ProcedureRegistry;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.security.AccessControl;
 import io.trino.security.AllowAllAccessControl;
@@ -29,138 +33,134 @@ import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.procedure.Procedure;
 import io.trino.spi.resourcegroups.ResourceGroupId;
 import io.trino.spi.security.AccessDeniedException;
-import io.trino.sql.analyzer.FeaturesConfig;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.tree.Call;
 import io.trino.sql.tree.QualifiedName;
+import io.trino.testing.QueryRunner;
+import io.trino.testing.StandaloneQueryRunner;
 import io.trino.testing.TestingAccessControlManager;
 import io.trino.transaction.TransactionManager;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.lang.invoke.MethodHandle;
 import java.net.URI;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
-import java.util.function.Function;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
-import static io.trino.metadata.MetadataManager.createTestMetadataManager;
-import static io.trino.spi.block.MethodHandleUtil.methodHandle;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
+import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.INSERT_TABLE;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingEventListenerManager.emptyEventListenerManager;
-import static io.trino.testing.TestingSession.createBogusTestingCatalog;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
-import static io.trino.transaction.InMemoryTransactionManager.createTestTransactionManager;
+import static io.trino.util.Reflection.methodHandle;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestCallTask
 {
+    private static final MethodHandle PROCEDURE_METHOD_HANDLE = methodHandle(TestingProcedure.class, "testingMethod", Target.class, ConnectorAccessControl.class);
     private ExecutorService executor;
+    private QueryRunner queryRunner;
 
-    private static boolean invoked;
-
-    @BeforeClass
+    @BeforeAll
     public void init()
     {
+        queryRunner = new StandaloneQueryRunner(TEST_SESSION);
+        queryRunner.installPlugin(new MockConnectorPlugin(MockConnectorFactory.create()));
+        queryRunner.createCatalog(TEST_CATALOG_NAME, "mock", ImmutableMap.of());
         executor = newCachedThreadPool(daemonThreadsNamed("call-task-test-%s"));
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void close()
     {
+        if (queryRunner != null) {
+            queryRunner.close();
+            queryRunner = null;
+        }
         executor.shutdownNow();
         executor = null;
-    }
-
-    @BeforeMethod
-    public void cleanup()
-    {
-        invoked = false;
     }
 
     @Test
     public void testExecute()
     {
-        executeCallTask(methodHandle(TestCallTask.class, "testingMethod"), transactionManager -> new AllowAllAccessControl());
-        assertThat(invoked).isTrue();
+        Target target = new Target();
+        executeCallTask(PROCEDURE_METHOD_HANDLE.bindTo(target), new AllowAllAccessControl());
+        assertThat(target.invoked).isTrue();
     }
 
     @Test
     public void testExecuteNoPermission()
     {
+        Target target = new Target();
         assertThatThrownBy(
-                () -> executeCallTask(methodHandle(TestCallTask.class, "testingMethod"), transactionManager -> new DenyAllAccessControl()))
+                () -> executeCallTask(PROCEDURE_METHOD_HANDLE.bindTo(target), new DenyAllAccessControl()))
                 .isInstanceOf(AccessDeniedException.class)
-                .hasMessage("Access Denied: Cannot execute procedure test.test.testing_procedure");
-
-        assertThat(invoked).isFalse();
+                .hasMessage("Access Denied: Cannot execute procedure test_catalog.test.testing_procedure");
+        assertThat(target.invoked).isFalse();
     }
 
     @Test
     public void testExecuteNoPermissionOnInsert()
     {
-        assertThatThrownBy(
-                () -> executeCallTask(
-                        methodHandle(TestingProcedure.class, "testingMethod", ConnectorAccessControl.class),
-                        transactionManager -> {
-                            TestingAccessControlManager accessControl = new TestingAccessControlManager(transactionManager, emptyEventListenerManager());
-                            accessControl.loadSystemAccessControl(AllowAllSystemAccessControl.NAME, ImmutableMap.of());
-                            accessControl.deny(privilege("testing_table", INSERT_TABLE));
-                            return accessControl;
-                        }))
+        TestingAccessControlManager accessControl = new TestingAccessControlManager(queryRunner.getTransactionManager(), emptyEventListenerManager(), new SecretsResolver(ImmutableMap.of()));
+        accessControl.loadSystemAccessControl(AllowAllSystemAccessControl.NAME, ImmutableMap.of());
+        accessControl.deny(privilege("testing_table", INSERT_TABLE));
+
+        assertThatThrownBy(() -> executeCallTask(PROCEDURE_METHOD_HANDLE.bindTo(new Target()), accessControl))
                 .isInstanceOf(AccessDeniedException.class)
-                .hasMessage("Access Denied: Cannot insert into table test.test.testing_table");
+                .hasMessage("Access Denied: Cannot insert into table test_catalog.test.testing_table");
     }
 
-    private void executeCallTask(MethodHandle methodHandle, Function<TransactionManager, AccessControl> accessControlProvider)
+    private void executeCallTask(MethodHandle methodHandle, AccessControl accessControl)
     {
-        TransactionManager transactionManager = createTransactionManager();
-        MetadataManager metadata = createMetadataManager(
-                transactionManager,
-                new Procedure(
-                        "test",
-                        "testing_procedure",
-                        ImmutableList.of(),
-                        methodHandle));
-        AccessControl accessControl = accessControlProvider.apply(transactionManager);
+        queryRunner.inTransaction(transactionSession -> {
+            TransactionManager transactionManager = queryRunner.getTransactionManager();
+            ProcedureRegistry procedureRegistry = new ProcedureRegistry(CatalogServiceProvider.singleton(
+                    queryRunner.getPlannerContext().getMetadata().getCatalogHandle(transactionSession, TEST_CATALOG_NAME).orElseThrow(),
+                    new CatalogProcedures(ImmutableList.of(new Procedure(
+                            "test",
+                            "testing_procedure",
+                            ImmutableList.of(),
+                            methodHandle)))));
 
-        new CallTask()
-                .execute(
-                        new Call(QualifiedName.of("testing_procedure"), ImmutableList.of()),
-                        transactionManager,
-                        metadata,
-                        accessControl,
-                        stateMachine(transactionManager, metadata, accessControl),
-                        ImmutableList.of(),
-                        WarningCollector.NOOP);
+            PlannerContext plannerContext = plannerContextBuilder()
+                    .withTransactionManager(transactionManager)
+                    .build();
+            new CallTask(transactionManager, plannerContext, accessControl, procedureRegistry)
+                    .execute(
+                            new Call(QualifiedName.of("testing_procedure"), ImmutableList.of()),
+                            stateMachine(transactionManager, plannerContext.getMetadata(), accessControl),
+                            ImmutableList.of(),
+                            WarningCollector.NOOP);
+            return null;
+        });
     }
 
-    private TransactionManager createTransactionManager()
-    {
-        CatalogManager catalogManager = new CatalogManager();
-        catalogManager.registerCatalog(createBogusTestingCatalog("test"));
-        return createTestTransactionManager(catalogManager);
-    }
-
-    private MetadataManager createMetadataManager(TransactionManager transactionManager, Procedure procedure)
-    {
-        MetadataManager metadata = createTestMetadataManager(transactionManager, new FeaturesConfig());
-        metadata.getProcedureRegistry().addProcedures(new CatalogName("test"), ImmutableList.of(procedure));
-        return metadata;
-    }
-
-    private QueryStateMachine stateMachine(TransactionManager transactionManager, MetadataManager metadata, AccessControl accessControl)
+    private QueryStateMachine stateMachine(TransactionManager transactionManager, Metadata metadata, AccessControl accessControl)
     {
         return QueryStateMachine.begin(
+                Optional.empty(),
                 "CALL testing_procedure()",
                 Optional.empty(),
-                testSession(transactionManager),
+                testSessionBuilder()
+                        .setCatalog(TEST_CATALOG_NAME)
+                        .setSchema("test")
+                        .build(),
                 URI.create("fake://uri"),
                 new ResourceGroupId("test"),
                 false,
@@ -169,27 +169,22 @@ public class TestCallTask
                 executor,
                 metadata,
                 WarningCollector.NOOP,
-                Optional.empty());
+                createPlanOptimizersStatsCollector(),
+                Optional.empty(),
+                true,
+                new NodeVersion("test"));
     }
 
-    private Session testSession(TransactionManager transactionManager)
+    private static class Target
     {
-        return testSessionBuilder()
-                .setCatalog("test")
-                .setSchema("test")
-                .setTransactionId(transactionManager.beginTransaction(true))
-                .build();
-    }
-
-    public static void testingMethod()
-    {
-        invoked = true;
+        public boolean invoked;
     }
 
     public static class TestingProcedure
     {
-        public static void testingMethod(ConnectorAccessControl connectorAccessControl)
+        public static void testingMethod(Target target, ConnectorAccessControl connectorAccessControl)
         {
+            target.invoked = true;
             connectorAccessControl.checkCanInsertIntoTable(null, new SchemaTableName("test", "testing_table"));
         }
     }

@@ -19,25 +19,34 @@ import com.google.common.io.Resources;
 import io.trino.Session;
 import io.trino.spi.security.Identity;
 import io.trino.testing.QueryRunner;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.File;
 
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.tpch.TpchTable.NATION;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestHiveFileBasedSecurity
 {
     private QueryRunner queryRunner;
 
-    @BeforeClass
+    @BeforeAll
     public void setUp()
             throws Exception
     {
         String path = new File(Resources.getResource(getClass(), "security.json").toURI()).getPath();
         queryRunner = HiveQueryRunner.builder()
+                .amendSession(session -> session.setIdentity(Identity.ofUser("hive")))
                 .setHiveProperties(ImmutableMap.of(
                         "hive.security", "file",
                         "security.config-file", path))
@@ -45,7 +54,7 @@ public class TestHiveFileBasedSecurity
                 .build();
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
     {
         queryRunner.close();
@@ -59,11 +68,21 @@ public class TestHiveFileBasedSecurity
         queryRunner.execute(admin, "SELECT * FROM nation");
     }
 
-    @Test(expectedExceptions = RuntimeException.class, expectedExceptionsMessageRegExp = ".*Access Denied: Cannot select from table tpch.nation.*")
+    @Test
     public void testNonAdminCannotRead()
     {
         Session bob = getSession("bob");
-        queryRunner.execute(bob, "SELECT * FROM nation");
+        assertThatThrownBy(() -> queryRunner.execute(bob, "SELECT * FROM nation"))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessageMatching(".*Access Denied: Cannot select from table tpch.nation.*");
+    }
+
+    @Test
+    public void testShowCreateSchemaDoesNotContainAuthorization()
+    {
+        Session admin = getSession("hive");
+        assertThat((String) queryRunner.execute(admin, "SHOW CREATE SCHEMA tpch").getOnlyValue())
+                .doesNotContain("AUTHORIZATION");
     }
 
     private Session getSession(String user)

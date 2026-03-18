@@ -47,12 +47,16 @@ public class RealDecoder
         }
 
         float decoded;
-        if (value instanceof Number) {
-            decoded = ((Number) value).floatValue();
+        if (value instanceof Number number) {
+            decoded = number.floatValue();
         }
-        else if (value instanceof String) {
+        else if (value instanceof String stringValue) {
+            if (stringValue.isEmpty()) {
+                output.appendNull();
+                return;
+            }
             try {
-                decoded = Float.parseFloat((String) value);
+                decoded = Float.parseFloat(stringValue);
             }
             catch (NumberFormatException e) {
                 throw new TrinoException(TYPE_MISMATCH, format("Cannot parse value for field '%s' as REAL: %s", path, value));

@@ -17,11 +17,16 @@ import io.trino.client.NodeVersion;
 import io.trino.spi.HostAddress;
 import io.trino.spi.Node;
 
+import java.net.InetAddress;
 import java.net.URI;
+import java.net.UnknownHostException;
+import java.util.Objects;
+import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Strings.emptyToNull;
 import static com.google.common.base.Strings.nullToEmpty;
+import static io.airlift.node.AddressToHostname.tryDecodeHostnameToAddress;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -56,16 +61,19 @@ public class InternalNode
         return internalUri.getHost();
     }
 
-    @Override
-    @Deprecated
-    public URI getHttpUri()
-    {
-        return getInternalUri();
-    }
-
     public URI getInternalUri()
     {
         return internalUri;
+    }
+
+    public InetAddress getInternalAddress()
+            throws UnknownHostException
+    {
+        Optional<InetAddress> address = tryDecodeHostnameToAddress(internalUri.getHost());
+        if (address.isPresent()) {
+            return address.get();
+        }
+        return InetAddress.getByName(internalUri.getHost());
     }
 
     @Override
@@ -101,13 +109,16 @@ public class InternalNode
             return false;
         }
         InternalNode o = (InternalNode) obj;
-        return nodeIdentifier.equals(o.nodeIdentifier);
+        return coordinator == o.coordinator &&
+                Objects.equals(nodeIdentifier, o.nodeIdentifier) &&
+                Objects.equals(internalUri, o.internalUri) &&
+                Objects.equals(nodeVersion, o.nodeVersion);
     }
 
     @Override
     public int hashCode()
     {
-        return nodeIdentifier.hashCode();
+        return Objects.hash(nodeIdentifier, internalUri, nodeVersion, coordinator);
     }
 
     @Override
@@ -117,6 +128,7 @@ public class InternalNode
                 .add("nodeIdentifier", nodeIdentifier)
                 .add("internalUri", internalUri)
                 .add("nodeVersion", nodeVersion)
+                .add("coordinator", coordinator)
                 .toString();
     }
 }

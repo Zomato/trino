@@ -31,13 +31,10 @@ public class LogicalExpression
 
         public Operator flip()
         {
-            switch (this) {
-                case AND:
-                    return OR;
-                case OR:
-                    return AND;
-            }
-            throw new IllegalArgumentException("Unsupported logical expression type: " + this);
+            return switch (this) {
+                case AND -> OR;
+                case OR -> AND;
+            };
         }
     }
 
@@ -81,9 +78,9 @@ public class LogicalExpression
     }
 
     @Override
-    public List<Node> getChildren()
+    public List<? extends Node> getChildren()
     {
-        return ImmutableList.copyOf(terms);
+        return terms;
     }
 
     public static LogicalExpression and(Expression left, Expression right)

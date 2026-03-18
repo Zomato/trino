@@ -15,12 +15,18 @@ package io.trino.server.security.oauth2;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.io.Resources;
+import com.google.inject.Key;
+import io.airlift.http.client.HttpClientConfig;
+import io.airlift.http.client.jetty.JettyHttpClient;
 import io.airlift.log.Level;
 import io.airlift.log.Logging;
-import io.airlift.testing.Closeables;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.SignatureAlgorithm;
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.impl.DefaultClaims;
+import io.trino.server.security.jwt.JwkService;
+import io.trino.server.security.jwt.JwkSigningKeyLocator;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.server.ui.OAuth2WebUiAuthenticationFilter;
 import io.trino.server.ui.WebUiModule;
@@ -31,9 +37,11 @@ import okhttp3.JavaNetCookieJar;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.IOException;
 import java.net.CookieManager;
@@ -47,20 +55,28 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static io.airlift.testing.Closeables.closeAll;
 import static io.trino.client.OkHttpUtil.setupInsecureSsl;
+import static io.trino.server.security.jwt.JwtUtil.newJwtBuilder;
+import static io.trino.server.security.jwt.JwtUtil.newJwtParserBuilder;
 import static io.trino.server.security.oauth2.TokenEndpointAuthMethod.CLIENT_SECRET_BASIC;
+import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
 import static io.trino.server.ui.OAuthWebUiCookie.OAUTH2_COOKIE;
-import static javax.servlet.http.HttpServletResponse.SC_OK;
-import static javax.ws.rs.core.HttpHeaders.LOCATION;
-import static javax.ws.rs.core.Response.Status.OK;
-import static javax.ws.rs.core.Response.Status.SEE_OTHER;
-import static javax.ws.rs.core.Response.Status.UNAUTHORIZED;
+import static jakarta.servlet.http.HttpServletResponse.SC_OK;
+import static jakarta.ws.rs.core.HttpHeaders.LOCATION;
+import static jakarta.ws.rs.core.Response.Status.OK;
+import static jakarta.ws.rs.core.Response.Status.SEE_OTHER;
+import static jakarta.ws.rs.core.Response.Status.UNAUTHORIZED;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.testng.Assert.assertEquals;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public abstract class BaseOAuth2WebUiAuthenticationFilterTest
 {
     protected static final Duration TTL_ACCESS_TOKEN_IN_SECONDS = Duration.ofSeconds(5);
@@ -75,27 +91,24 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
     private static final String UNTRUSTED_CLIENT_SECRET = "untrusted-secret";
     private static final String UNTRUSTED_CLIENT_AUDIENCE = "https://untrusted.com";
 
-    private final Logging logging = Logging.initialize();
-    protected final OkHttpClient httpClient;
+    protected OkHttpClient httpClient;
     protected TestingHydraIdentityProvider hydraIdP;
-
     private TestingTrinoServer server;
     private URI serverUri;
     private URI uiUri;
 
-    protected BaseOAuth2WebUiAuthenticationFilterTest()
+    @BeforeAll
+    public void setup()
+            throws Exception
     {
+        Logging logging = Logging.initialize();
+        logging.setLevel(OAuth2WebUiAuthenticationFilter.class.getName(), Level.DEBUG);
+        logging.setLevel(OAuth2Service.class.getName(), Level.DEBUG);
+
         OkHttpClient.Builder httpClientBuilder = new OkHttpClient.Builder();
         setupInsecureSsl(httpClientBuilder);
         httpClientBuilder.followRedirects(false);
         httpClient = httpClientBuilder.build();
-    }
-
-    @BeforeClass
-    public void setup()
-            throws Exception
-    {
-        logging.setLevel(OAuth2WebUiAuthenticationFilter.class.getName(), Level.DEBUG);
 
         hydraIdP = getHydraIdp();
         String idpUrl = "https://localhost:" + hydraIdP.getAuthPort();
@@ -105,7 +118,7 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                 .setAdditionalModule(new WebUiModule())
                 .setProperties(getOAuth2Config(idpUrl))
                 .build();
-        server.waitForNodeRefresh(Duration.ofSeconds(10));
+        server.getInstance(Key.get(OAuth2Client.class)).load();
         serverUri = server.getHttpsBaseUrl();
         uiUri = serverUri.resolve("/ui/");
 
@@ -114,32 +127,47 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                 TRINO_CLIENT_SECRET,
                 CLIENT_SECRET_BASIC,
                 ImmutableList.of(TRINO_AUDIENCE, ADDITIONAL_AUDIENCE),
-                serverUri + "/oauth2/callback");
+                serverUri + "/oauth2/callback",
+                serverUri + "/ui/logout/logout.html");
         hydraIdP.createClient(
                 TRUSTED_CLIENT_ID,
                 TRUSTED_CLIENT_SECRET,
                 CLIENT_SECRET_BASIC,
                 ImmutableList.of(TRUSTED_CLIENT_ID),
-                serverUri + "/oauth2/callback");
+                serverUri + "/oauth2/callback",
+                serverUri + "/ui/logout/logout.html");
         hydraIdP.createClient(
                 UNTRUSTED_CLIENT_ID,
                 UNTRUSTED_CLIENT_SECRET,
                 CLIENT_SECRET_BASIC,
                 ImmutableList.of(UNTRUSTED_CLIENT_AUDIENCE),
-                "https://untrusted.com/callback");
+                "https://untrusted.com/callback",
+                "https://untrusted.com/logout_callback");
     }
 
-    protected abstract ImmutableMap<String, String> getOAuth2Config(String idpUrl);
+    protected abstract Map<String, String> getOAuth2Config(String idpUrl);
 
     protected abstract TestingHydraIdentityProvider getHydraIdp()
             throws Exception;
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public void tearDown()
             throws Exception
     {
+        Logging logging = Logging.initialize();
         logging.clearLevel(OAuth2WebUiAuthenticationFilter.class.getName());
-        Closeables.closeAll(server, hydraIdP);
+        logging.clearLevel(OAuth2Service.class.getName());
+
+        closeAll(
+                server,
+                hydraIdP,
+                () -> {
+                    httpClient.dispatcher().executorService().shutdown();
+                    httpClient.connectionPool().evictAll();
+                });
+        server = null;
+        hydraIdP = null;
+        httpClient = null;
     }
 
     @Test
@@ -169,14 +197,16 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
             throws NoSuchAlgorithmException, IOException
     {
         KeyPairGenerator keyGenerator = KeyPairGenerator.getInstance("RSA");
-        SignatureAlgorithm signatureAlgorithm = SignatureAlgorithm.RS256;
         keyGenerator.initialize(4096);
         long now = Instant.now().getEpochSecond();
-        String token = Jwts.builder()
-                .setHeaderParam("alg", "RS256")
-                .setHeaderParam("kid", "public:f467aa08-1c1b-4cde-ba45-84b0ef5d2ba8")
-                .setHeaderParam("typ", "JWT")
-                .setClaims(
+        String token = newJwtBuilder()
+                .header().add(ImmutableMap.<String, Object>builder()
+                        .put("alg", "RS256")
+                        .put("kid", "public:f467aa08-1c1b-4cde-ba45-84b0ef5d2ba8")
+                        .put("typ", "JWT")
+                        .buildOrThrow())
+                .and()
+                .claims(
                         new DefaultClaims(
                                 ImmutableMap.<String, Object>builder()
                                         .put("aud", ImmutableList.of())
@@ -184,12 +214,12 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                                         .put("exp", now + 60L)
                                         .put("iat", now)
                                         .put("iss", "https://hydra:4444/")
-                                        .put("jti", UUID.randomUUID())
+                                        .put("jti", UUID.randomUUID().toString())
                                         .put("nbf", now)
                                         .put("scp", ImmutableList.of("openid"))
                                         .put("sub", "foo@bar.com")
-                                        .build()))
-                .signWith(signatureAlgorithm, keyGenerator.generateKeyPair().getPrivate())
+                                        .buildOrThrow()))
+                .signWith(keyGenerator.generateKeyPair().getPrivate())
                 .compact();
         try (Response response = httpClientWithOAuth2Cookie(token, false)
                 .newCall(uiCall().build())
@@ -203,10 +233,10 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
             throws IOException
     {
         String token = hydraIdP.getToken(UNTRUSTED_CLIENT_ID, UNTRUSTED_CLIENT_SECRET, ImmutableList.of(UNTRUSTED_CLIENT_AUDIENCE));
-        try (Response response = httpClientWithOAuth2Cookie(token, true)
+        try (Response response = httpClientWithOAuth2Cookie(token, false)
                 .newCall(uiCall().build())
                 .execute()) {
-            assertUnauthorizedResponse(response);
+            assertRedirectResponse(response);
         }
     }
 
@@ -243,22 +273,40 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
         assertThat(cookieStore.get(uiUri)).isEmpty();
 
         // access UI and follow redirects in order to get OAuth2 cookie
-        Response response = httpClient.newCall(
-                new Request.Builder()
-                        .url(uiUri.toURL())
-                        .get()
-                        .build())
-                .execute();
-
-        assertEquals(response.code(), SC_OK);
-        assertEquals(response.request().url().toString(), uiUri.toString());
+        try (Response response = httpClient.newCall(
+                        new Request.Builder()
+                                .url(uiUri.toURL())
+                                .get()
+                                .build())
+                .execute()) {
+            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.request().url().toString()).isEqualTo(uiUri.toString());
+        }
         Optional<HttpCookie> oauth2Cookie = cookieStore.get(uiUri)
                 .stream()
                 .filter(cookie -> cookie.getName().equals(OAUTH2_COOKIE))
                 .findFirst();
         assertThat(oauth2Cookie).isNotEmpty();
-        assertTrinoCookie(oauth2Cookie.get());
+        assertTrinoOAuth2Cookie(oauth2Cookie.get());
         assertUICallWithCookie(oauth2Cookie.get().getValue());
+
+        Optional<HttpCookie> idTokenCookie = cookieStore.get(uiUri)
+                .stream()
+                .filter(cookie -> cookie.getName().equals(ID_TOKEN_COOKIE))
+                .findFirst();
+        assertThat(idTokenCookie).isNotEmpty();
+        assertIdTokenCookie(idTokenCookie.get());
+
+        try (Response response = httpClient.newCall(
+                        new Request.Builder()
+                                .url(uiUri.resolve("logout").toURL())
+                                .get()
+                                .build())
+                .execute()) {
+            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.request().url().toString()).isEqualTo(uiUri.resolve("logout/logout.html").toString());
+        }
+        assertThat(cookieStore.get(uiUri)).isEmpty();
     }
 
     @Test
@@ -267,7 +315,7 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
     {
         String token = hydraIdP.getToken(TRINO_CLIENT_ID, TRINO_CLIENT_SECRET, ImmutableList.of(TRINO_AUDIENCE));
         assertUICallWithCookie(token);
-        Thread.sleep(TTL_ACCESS_TOKEN_IN_SECONDS.plusSeconds(1).toMillis()); // wait for the token expiration
+        Thread.sleep(TTL_ACCESS_TOKEN_IN_SECONDS.plusSeconds(1).toMillis()); // wait for the token expiration = ttl of access token + 1 sec
         try (Response response = httpClientWithOAuth2Cookie(token, false).newCall(uiCall().build()).execute()) {
             assertRedirectResponse(response);
         }
@@ -287,18 +335,52 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                 .get();
     }
 
-    private void assertTrinoCookie(HttpCookie cookie)
+    private void assertTrinoOAuth2Cookie(HttpCookie cookie)
     {
         assertThat(cookie.getName()).isEqualTo(OAUTH2_COOKIE);
+        assertCookieAttributes(cookie);
+        validateAccessToken(cookie.getValue());
+    }
+
+    private void assertIdTokenCookie(HttpCookie cookie)
+    {
+        assertThat(cookie.getName()).isEqualTo(ID_TOKEN_COOKIE);
+        assertCookieAttributes(cookie);
+        String idToken = cookie.getValue();
+
+        assertThat(idToken).isNotBlank();
+
+        Jws<Claims> jwt = parseJwsClaims(idToken);
+        Claims claims = jwt.getPayload();
+        assertThat(claims.getSubject()).isEqualTo("foo@bar.com");
+        assertThat(claims.getAudience()).isEqualTo(ImmutableSet.of(TRINO_CLIENT_ID));
+        assertThat(claims.getIssuer()).isEqualTo("https://localhost:4444/");
+    }
+
+    private void assertCookieAttributes(HttpCookie cookie)
+    {
         assertThat(cookie.getDomain()).isIn("127.0.0.1", "::1");
         assertThat(cookie.getPath()).isEqualTo("/ui/");
         assertThat(cookie.getSecure()).isTrue();
         assertThat(cookie.isHttpOnly()).isTrue();
         assertThat(cookie.getMaxAge()).isLessThanOrEqualTo(TTL_ACCESS_TOKEN_IN_SECONDS.getSeconds());
-        validateAccessToken(cookie.getValue());
     }
 
     protected abstract void validateAccessToken(String accessToken);
+
+    protected Jws<Claims> parseJwsClaims(String claimsJws)
+    {
+        HttpClientConfig httpClientConfig = new HttpClientConfig()
+                .setTrustStorePath(Resources.getResource("cert/localhost.pem").getPath());
+        try (JettyHttpClient httpClient = new JettyHttpClient(httpClientConfig)) {
+            return newJwtParserBuilder()
+                    .keyLocator(new JwkSigningKeyLocator(new JwkService(
+                            URI.create("https://localhost:" + hydraIdP.getAuthPort() + "/.well-known/jwks.json"),
+                            httpClient)))
+                    .build()
+                    .parseSignedClaims(claimsJws);
+        }
+    }
 
     private void assertUICallWithCookie(String cookieValue)
             throws IOException
@@ -311,7 +393,6 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
         }
     }
 
-    @SuppressWarnings("NullableProblems")
     private OkHttpClient httpClientWithOAuth2Cookie(String cookieValue, boolean followRedirects)
     {
         OkHttpClient.Builder httpClientBuilder = new OkHttpClient.Builder();

@@ -15,32 +15,29 @@ package io.trino.plugin.accumulo.index;
 
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
-import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.MultimapBuilder;
+import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.plugin.accumulo.conf.AccumuloConfig;
 import io.trino.plugin.accumulo.model.AccumuloColumnConstraint;
 import io.trino.spi.TrinoException;
+import jakarta.annotation.PreDestroy;
+import org.apache.accumulo.core.client.AccumuloClient;
 import org.apache.accumulo.core.client.BatchScanner;
-import org.apache.accumulo.core.client.Connector;
-import org.apache.accumulo.core.client.TableNotFoundException;
 import org.apache.accumulo.core.data.Key;
 import org.apache.accumulo.core.data.PartialKey;
 import org.apache.accumulo.core.data.Range;
 import org.apache.accumulo.core.data.Value;
 import org.apache.accumulo.core.security.Authorizations;
-import org.apache.commons.lang3.tuple.Pair;
 import org.apache.hadoop.io.Text;
-
-import javax.annotation.PreDestroy;
-import javax.inject.Inject;
 
 import java.util.Collection;
 import java.util.HashMap;
@@ -59,6 +56,7 @@ import java.util.stream.Collectors;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.Streams.stream;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.accumulo.AccumuloErrorCode.UNEXPECTED_ACCUMULO_ERROR;
 import static io.trino.plugin.accumulo.index.Indexer.CARDINALITY_CQ_AS_TEXT;
 import static io.trino.plugin.accumulo.index.Indexer.getIndexColumnFamily;
@@ -80,16 +78,16 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 public class ColumnCardinalityCache
 {
     private static final Logger LOG = Logger.get(ColumnCardinalityCache.class);
-    private final Connector connector;
+    private final AccumuloClient client;
     private final ExecutorService coreExecutor;
     private final BoundedExecutor executorService;
-    private final LoadingCache<CacheKey, Long> cache;
+    private final NonEvictableLoadingCache<CacheKey, Long> cache;
 
     @Inject
-    public ColumnCardinalityCache(Connector connector, AccumuloConfig config)
+    public ColumnCardinalityCache(AccumuloClient client, AccumuloConfig config)
     {
-        this.connector = requireNonNull(connector, "connector is null");
-        int size = requireNonNull(config, "config is null").getCardinalityCacheSize();
+        this.client = requireNonNull(client, "client is null");
+        int size = config.getCardinalityCacheSize();
         Duration expireDuration = config.getCardinalityCacheExpiration();
 
         // Create a bounded executor with a pool size at 4x number of processors
@@ -97,10 +95,11 @@ public class ColumnCardinalityCache
         this.executorService = new BoundedExecutor(coreExecutor, 4 * Runtime.getRuntime().availableProcessors());
 
         LOG.debug("Created new cache size %d expiry %s", size, expireDuration);
-        cache = CacheBuilder.newBuilder()
-                .maximumSize(size)
-                .expireAfterWrite(expireDuration.toMillis(), MILLISECONDS)
-                .build(new CardinalityCacheLoader());
+        cache = buildNonEvictableCache(
+                CacheBuilder.newBuilder()
+                        .maximumSize(size)
+                        .expireAfterWrite(expireDuration.toMillis(), MILLISECONDS),
+                new CardinalityCacheLoader());
     }
 
     @PreDestroy
@@ -120,17 +119,15 @@ public class ColumnCardinalityCache
      * @param earlyReturnThreshold Smallest acceptable cardinality to return early while other tasks complete
      * @param pollingDuration Duration for polling the cardinality completion service
      * @return An immutable multimap of cardinality to column constraint, sorted by cardinality from smallest to largest
-     * @throws TableNotFoundException If the metrics table does not exist
-     * @throws ExecutionException If another error occurs; I really don't even know anymore.
      */
     public Multimap<Long, AccumuloColumnConstraint> getCardinalities(String schema, String table, Authorizations auths, Multimap<AccumuloColumnConstraint, Range> idxConstraintRangePairs, long earlyReturnThreshold, Duration pollingDuration)
     {
         // Submit tasks to the executor to fetch column cardinality, adding it to the Guava cache if necessary
-        CompletionService<Pair<Long, AccumuloColumnConstraint>> executor = new ExecutorCompletionService<>(executorService);
+        CompletionService<Entry<Long, AccumuloColumnConstraint>> executor = new ExecutorCompletionService<>(executorService);
         idxConstraintRangePairs.asMap().forEach((key, value) -> executor.submit(() -> {
-            long cardinality = getColumnCardinality(schema, table, auths, key.getFamily(), key.getQualifier(), value);
-            LOG.debug("Cardinality for column %s is %s", key.getName(), cardinality);
-            return Pair.of(cardinality, key);
+            long cardinality = getColumnCardinality(schema, table, auths, key.family(), key.qualifier(), value);
+            LOG.debug("Cardinality for column %s is %s", key.name(), cardinality);
+            return Map.entry(cardinality, key);
         }));
 
         // Create a multi map sorted by cardinality
@@ -144,10 +141,10 @@ public class ColumnCardinalityCache
 
                 // Poll each task, retrieving the result if it is done
                 for (int i = 0; i < numTasks; ++i) {
-                    Future<Pair<Long, AccumuloColumnConstraint>> futureCardinality = executor.poll();
+                    Future<Entry<Long, AccumuloColumnConstraint>> futureCardinality = executor.poll();
                     if (futureCardinality != null && futureCardinality.isDone()) {
-                        Pair<Long, AccumuloColumnConstraint> columnCardinality = futureCardinality.get();
-                        cardinalityToConstraints.put(columnCardinality.getLeft(), columnCardinality.getRight());
+                        Entry<Long, AccumuloColumnConstraint> columnCardinality = futureCardinality.get();
+                        cardinalityToConstraints.put(columnCardinality.getKey(), columnCardinality.getValue());
                     }
                 }
 
@@ -342,8 +339,8 @@ public class ColumnCardinalityCache
             Text columnFamily = new Text(getIndexColumnFamily(key.getFamily().getBytes(UTF_8), key.getQualifier().getBytes(UTF_8)).array());
 
             // Create scanner for querying the range
-            BatchScanner scanner = connector.createBatchScanner(metricsTable, key.auths, 10);
-            scanner.setRanges(connector.tableOperations().splitRangeByTablets(metricsTable, key.range, Integer.MAX_VALUE));
+            BatchScanner scanner = client.createBatchScanner(metricsTable, key.auths, 10);
+            scanner.setRanges(client.tableOperations().splitRangeByTablets(metricsTable, key.range, Integer.MAX_VALUE));
             scanner.fetchColumn(columnFamily, CARDINALITY_CQ_AS_TEXT);
 
             try {
@@ -384,7 +381,7 @@ public class ColumnCardinalityCache
             String metricsTable = getMetricsTableName(anyKey.getSchema(), anyKey.getTable());
             Text columnFamily = new Text(getIndexColumnFamily(anyKey.getFamily().getBytes(UTF_8), anyKey.getQualifier().getBytes(UTF_8)).array());
 
-            BatchScanner scanner = connector.createBatchScanner(metricsTable, anyKey.getAuths(), 10);
+            BatchScanner scanner = client.createBatchScanner(metricsTable, anyKey.getAuths(), 10);
             try {
                 scanner.setRanges(stream(keys).map(CacheKey::getRange).collect(Collectors.toList()));
                 scanner.fetchColumn(columnFamily, CARDINALITY_CQ_AS_TEXT);

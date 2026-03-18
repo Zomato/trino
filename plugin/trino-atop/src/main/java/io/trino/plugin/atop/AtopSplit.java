@@ -16,32 +16,39 @@ package io.trino.plugin.atop;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.spi.HostAddress;
 import io.trino.spi.connector.ConnectorSplit;
 
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.airlift.slice.SizeOf.estimatedSizeOf;
+import static io.airlift.slice.SizeOf.instanceSize;
 import static java.time.Instant.ofEpochSecond;
 import static java.util.Objects.requireNonNull;
 
 public class AtopSplit
         implements ConnectorSplit
 {
+    private static final int INSTANCE_SIZE = instanceSize(AtopSplit.class);
+
     private final HostAddress host;
-    private final ZonedDateTime date;
+    private final long epochSeconds;
+    private final String timeZoneId;
 
     @JsonCreator
     public AtopSplit(
             @JsonProperty("host") HostAddress host,
             @JsonProperty("epochSeconds") long epochSeconds,
-            @JsonProperty("timeZone") ZoneId timeZone)
+            @JsonProperty("timeZoneId") String timeZoneId)
     {
         this.host = requireNonNull(host, "host is null");
-        requireNonNull(timeZone, "timeZone is null");
-        this.date = ZonedDateTime.ofInstant(ofEpochSecond(epochSeconds), timeZone);
+        this.epochSeconds = epochSeconds;
+        this.timeZoneId = requireNonNull(timeZoneId, "timeZoneId  is null");
     }
 
     @JsonProperty
@@ -53,18 +60,18 @@ public class AtopSplit
     @JsonProperty
     public long getEpochSeconds()
     {
-        return date.toEpochSecond();
+        return epochSeconds;
     }
 
     @JsonProperty
-    public ZoneId getTimeZone()
+    public String getTimeZoneId()
     {
-        return date.getZone();
+        return timeZoneId;
     }
 
     public ZonedDateTime getDate()
     {
-        return date;
+        return ZonedDateTime.ofInstant(ofEpochSecond(epochSeconds), ZoneId.of(timeZoneId));
     }
 
     @Override
@@ -81,9 +88,17 @@ public class AtopSplit
     }
 
     @Override
-    public Object getInfo()
+    public Map<String, String> getSplitInfo()
     {
-        return this;
+        return ImmutableMap.of("host", host.toString(), "epochSeconds", String.valueOf(epochSeconds), "timeZoneId", timeZoneId);
+    }
+
+    @Override
+    public long getRetainedSizeInBytes()
+    {
+        return INSTANCE_SIZE
+                + host.getRetainedSizeInBytes()
+                + estimatedSizeOf(timeZoneId);
     }
 
     @Override
@@ -91,7 +106,8 @@ public class AtopSplit
     {
         return toStringHelper(this)
                 .add("host", host)
-                .add("date", date)
+                .add("epochSeconds", epochSeconds)
+                .add("timeZoneId", timeZoneId)
                 .toString();
     }
 }

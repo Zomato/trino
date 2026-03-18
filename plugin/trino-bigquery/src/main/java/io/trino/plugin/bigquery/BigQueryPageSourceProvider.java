@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.bigquery;
 
+import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorPageSource;
@@ -23,9 +24,8 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 
-import javax.inject.Inject;
-
 import java.util.List;
+import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -36,14 +36,24 @@ public class BigQueryPageSourceProvider
 {
     private static final Logger log = Logger.get(BigQueryPageSourceProvider.class);
 
-    private final BigQueryStorageClientFactory bigQueryStorageClientFactory;
+    private final BigQueryClientFactory bigQueryClientFactory;
+    private final BigQueryReadClientFactory bigQueryReadClientFactory;
+    private final BigQueryTypeManager typeManager;
     private final int maxReadRowsRetries;
+    private final boolean arrowSerializationEnabled;
 
     @Inject
-    public BigQueryPageSourceProvider(BigQueryStorageClientFactory bigQueryStorageClientFactory, BigQueryConfig config)
+    public BigQueryPageSourceProvider(
+            BigQueryClientFactory bigQueryClientFactory,
+            BigQueryReadClientFactory bigQueryReadClientFactory,
+            BigQueryTypeManager typeManager,
+            BigQueryConfig config)
     {
-        this.bigQueryStorageClientFactory = requireNonNull(bigQueryStorageClientFactory, "bigQueryStorageClientFactory is null");
-        this.maxReadRowsRetries = requireNonNull(config, "config is null").getMaxReadRowsRetries();
+        this.bigQueryClientFactory = requireNonNull(bigQueryClientFactory, "bigQueryClientFactory is null");
+        this.bigQueryReadClientFactory = requireNonNull(bigQueryReadClientFactory, "bigQueryReadClientFactory is null");
+        this.typeManager = requireNonNull(typeManager, "typeManager is null");
+        this.maxReadRowsRetries = config.getMaxReadRowsRetries();
+        this.arrowSerializationEnabled = config.isArrowSerializationEnabled();
     }
 
     @Override
@@ -71,6 +81,48 @@ public class BigQueryPageSourceProvider
                 .map(BigQueryColumnHandle.class::cast)
                 .collect(toImmutableList());
 
-        return new BigQueryResultPageSource(bigQueryStorageClientFactory, maxReadRowsRetries, bigQuerySplit, bigQueryColumnHandles);
+        return createPageSource(session, (BigQueryTableHandle) table, bigQuerySplit, bigQueryColumnHandles);
+    }
+
+    private ConnectorPageSource createPageSource(
+            ConnectorSession session,
+            BigQueryTableHandle table,
+            BigQuerySplit split,
+            List<BigQueryColumnHandle> columnHandles)
+    {
+        return switch (split.getMode()) {
+            case STORAGE -> createStoragePageSource(session, split, columnHandles);
+            case QUERY -> createQueryPageSource(session, table, columnHandles, split.getFilter());
+        };
+    }
+
+    private ConnectorPageSource createStoragePageSource(ConnectorSession session, BigQuerySplit split, List<BigQueryColumnHandle> columnHandles)
+    {
+        if (arrowSerializationEnabled) {
+            return new BigQueryStorageArrowPageSource(
+                    typeManager,
+                    bigQueryReadClientFactory.create(session),
+                    maxReadRowsRetries,
+                    split,
+                    columnHandles);
+        }
+        return new BigQueryStorageAvroPageSource(
+                bigQueryReadClientFactory.create(session),
+                typeManager,
+                maxReadRowsRetries,
+                split,
+                columnHandles);
+    }
+
+    private ConnectorPageSource createQueryPageSource(ConnectorSession session, BigQueryTableHandle table, List<BigQueryColumnHandle> columnHandles, Optional<String> filter)
+    {
+        return new BigQueryQueryPageSource(
+                session,
+                typeManager,
+                bigQueryClientFactory.create(session),
+                table,
+                columnHandles.stream().map(BigQueryColumnHandle::name).collect(toImmutableList()),
+                columnHandles.stream().map(BigQueryColumnHandle::trinoType).collect(toImmutableList()),
+                filter);
     }
 }

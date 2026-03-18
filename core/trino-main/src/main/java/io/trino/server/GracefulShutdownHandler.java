@@ -13,14 +13,13 @@
  */
 package io.trino.server;
 
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import com.google.inject.Inject;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
+import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskInfo;
-import io.trino.execution.TaskManager;
-
-import javax.annotation.concurrent.GuardedBy;
-import javax.inject.Inject;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -48,7 +47,7 @@ public class GracefulShutdownHandler
     private final ScheduledExecutorService shutdownHandler = newSingleThreadScheduledExecutor(threadsNamed("shutdown-handler-%s"));
     private final ExecutorService lifeCycleStopper = newSingleThreadExecutor(threadsNamed("lifecycle-stopper-%s"));
     private final LifeCycleManager lifeCycleManager;
-    private final TaskManager sqlTaskManager;
+    private final SqlTaskManager sqlTaskManager;
     private final boolean isCoordinator;
     private final ShutdownAction shutdownAction;
     private final Duration gracePeriod;
@@ -58,7 +57,7 @@ public class GracefulShutdownHandler
 
     @Inject
     public GracefulShutdownHandler(
-            TaskManager sqlTaskManager,
+            SqlTaskManager sqlTaskManager,
             ServerConfig serverConfig,
             ShutdownAction shutdownAction,
             LifeCycleManager lifeCycleManager)
@@ -66,7 +65,7 @@ public class GracefulShutdownHandler
         this.sqlTaskManager = requireNonNull(sqlTaskManager, "sqlTaskManager is null");
         this.shutdownAction = requireNonNull(shutdownAction, "shutdownAction is null");
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
-        this.isCoordinator = requireNonNull(serverConfig, "serverConfig is null").isCoordinator();
+        this.isCoordinator = serverConfig.isCoordinator();
         this.gracePeriod = serverConfig.getGracePeriod();
     }
 
@@ -97,7 +96,7 @@ public class GracefulShutdownHandler
             CountDownLatch countDownLatch = new CountDownLatch(activeTasks.size());
 
             for (TaskInfo taskInfo : activeTasks) {
-                sqlTaskManager.addStateChangeListener(taskInfo.getTaskStatus().getTaskId(), newState -> {
+                sqlTaskManager.addStateChangeListener(taskInfo.taskStatus().getTaskId(), newState -> {
                     if (newState.isDone()) {
                         countDownLatch.countDown();
                     }
@@ -147,7 +146,7 @@ public class GracefulShutdownHandler
     {
         return sqlTaskManager.getAllTaskInfo()
                 .stream()
-                .filter(taskInfo -> !taskInfo.getTaskStatus().getState().isDone())
+                .filter(taskInfo -> !taskInfo.taskStatus().getState().isDone())
                 .collect(toImmutableList());
     }
 

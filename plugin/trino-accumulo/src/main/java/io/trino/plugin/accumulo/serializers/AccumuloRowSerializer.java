@@ -16,8 +16,13 @@ package io.trino.plugin.accumulo.serializers;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.trino.plugin.accumulo.Types;
+import io.trino.spi.block.ArrayBlockBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.MapBlockBuilder;
+import io.trino.spi.block.SqlMap;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeUtils;
 import io.trino.spi.type.VarcharType;
@@ -25,13 +30,14 @@ import org.apache.accumulo.core.data.Key;
 import org.apache.accumulo.core.data.Value;
 import org.apache.hadoop.io.Text;
 
-import java.sql.Date;
 import java.sql.Time;
 import java.sql.Timestamp;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+
+import static io.trino.spi.block.MapValueBuilder.buildMapValue;
 
 /**
  * Interface for deserializing the data in Accumulo into a Trino row.
@@ -168,7 +174,7 @@ public interface AccumuloRowSerializer
      * @param name Column name
      * @return Date value
      */
-    Date getDate(String name);
+    long getDate(String name);
 
     /**
      * Encode the given Date value into the given Text object.
@@ -176,7 +182,7 @@ public interface AccumuloRowSerializer
      * @param text Text object to set
      * @param value Value to encode
      */
-    void setDate(Text text, Date value);
+    void setDate(Text text, long value);
 
     /**
      * Gets the Double value of the given Trino column.
@@ -249,16 +255,12 @@ public interface AccumuloRowSerializer
      * @param type Map type
      * @return Map value
      */
-    Block getMap(String name, Type type);
+    SqlMap getMap(String name, Type type);
 
     /**
      * Encode the given map Block into the given Text object.
-     *
-     * @param text Text object to set
-     * @param type Map type
-     * @param block Map block
      */
-    void setMap(Text text, Type type, Block block);
+    void setMap(Text text, Type type, SqlMap map);
 
     /**
      * Gets the Short value of the given Trino column.
@@ -343,11 +345,10 @@ public interface AccumuloRowSerializer
     /**
      * Encodes a Trino Java object to a byte array based on the given type.
      * <p>
-     * Java Lists and Maps can be converted to Blocks using
+     * Java Lists and Maps can be converted to Trino values using
      * {@link AccumuloRowSerializer#getBlockFromArray(Type, java.util.List)} and
-     * {@link AccumuloRowSerializer#getBlockFromMap(Type, Map)}
-     * <p>
-     * <table summary="Expected data types">
+     * {@link AccumuloRowSerializer#getSqlMapFromMap(Type, Map)}
+     * <table>
      * <tr>
      * <th>Type to Encode</th>
      * <th>Expected Java Object</th>
@@ -366,7 +367,7 @@ public interface AccumuloRowSerializer
      * </tr>
      * <tr>
      * <td>DATE</td>
-     * <td>java.sql.Date, Long</td>
+     * <td>long</td>
      * </tr>
      * <tr>
      * <td>DOUBLE</td>
@@ -421,9 +422,8 @@ public interface AccumuloRowSerializer
      * <p>
      * Blocks from ARRAY and MAP types can be converted
      * to Java Lists and Maps using {@link AccumuloRowSerializer#getArrayFromBlock(Type, Block)}
-     * and {@link AccumuloRowSerializer#getMapFromBlock(Type, Block)}
-     * <p>
-     * <table summary="Expected data types">
+     * and {@link AccumuloRowSerializer#getMapFromSqlMap(Type, SqlMap)} (Type, Block)}
+     * <table>
      * <tr>
      * <th>Encoded Type</th>
      * <th>Returned Java Object</th>
@@ -506,19 +506,19 @@ public interface AccumuloRowSerializer
     }
 
     /**
-     * Given the map type and Trino Block, decodes the Block into a map of values.
-     *
-     * @param type Map type
-     * @param block Map block
-     * @return List of values
+     * Given the map type and Trino SqlMap, decodes the SqlMap into a Java map of values.
      */
-    static Map<Object, Object> getMapFromBlock(Type type, Block block)
+    static Map<Object, Object> getMapFromSqlMap(Type type, SqlMap sqlMap)
     {
-        Map<Object, Object> map = new HashMap<>(block.getPositionCount() / 2);
+        Map<Object, Object> map = new HashMap<>(sqlMap.getSize());
         Type keyType = Types.getKeyType(type);
         Type valueType = Types.getValueType(type);
-        for (int i = 0; i < block.getPositionCount(); i += 2) {
-            map.put(readObject(keyType, block, i), readObject(valueType, block, i + 1));
+
+        int rawOffset = sqlMap.getRawOffset();
+        Block rawKeyBlock = sqlMap.getRawKeyBlock();
+        Block rawValueBlock = sqlMap.getRawValueBlock();
+        for (int i = 0; i < sqlMap.getSize(); i++) {
+            map.put(readObject(keyType, rawKeyBlock, rawOffset + i), readObject(valueType, rawValueBlock, rawOffset + i));
         }
         return map;
     }
@@ -540,32 +540,29 @@ public interface AccumuloRowSerializer
     }
 
     /**
-     * Encodes the given map into a Block.
+     * Encodes the given Java map into a SqlMap.
      *
-     * @param mapType Trino type of the map
+     * @param type Trino type of the map
      * @param map Map of key/value pairs to encode
-     * @return Trino Block
+     * @return Trino SqlMap
      */
-    static Block getBlockFromMap(Type mapType, Map<?, ?> map)
+    static SqlMap getSqlMapFromMap(Type type, Map<?, ?> map)
     {
-        Type keyType = mapType.getTypeParameters().get(0);
-        Type valueType = mapType.getTypeParameters().get(1);
+        MapType mapType = (MapType) type;
+        Type keyType = mapType.getKeyType();
+        Type valueType = mapType.getValueType();
 
-        BlockBuilder mapBlockBuilder = mapType.createBlockBuilder(null, 1);
-        BlockBuilder builder = mapBlockBuilder.beginBlockEntry();
-
-        for (Entry<?, ?> entry : map.entrySet()) {
-            writeObject(builder, keyType, entry.getKey());
-            writeObject(builder, valueType, entry.getValue());
-        }
-
-        mapBlockBuilder.closeEntry();
-        return (Block) mapType.getObject(mapBlockBuilder, 0);
+        return buildMapValue(mapType, map.size(), (keyBuilder, valueBuilder) -> {
+            map.forEach((key, value) -> {
+                writeObject(keyBuilder, keyType, key);
+                writeObject(valueBuilder, valueType, value);
+            });
+        });
     }
 
     /**
      * Recursive helper function used by {@link AccumuloRowSerializer#getBlockFromArray} and
-     * {@link AccumuloRowSerializer#getBlockFromMap} to add the given object to the given block
+     * {@link AccumuloRowSerializer#getSqlMapFromMap} to add the given object to the given block
      * builder. Supports nested complex types!
      *
      * @param builder Block builder
@@ -575,20 +572,20 @@ public interface AccumuloRowSerializer
     static void writeObject(BlockBuilder builder, Type type, Object obj)
     {
         if (Types.isArrayType(type)) {
-            BlockBuilder arrayBldr = builder.beginBlockEntry();
-            Type elementType = Types.getElementType(type);
-            for (Object item : (List<?>) obj) {
-                writeObject(arrayBldr, elementType, item);
-            }
-            builder.closeEntry();
+            ((ArrayBlockBuilder) builder).buildEntry(elementBuilder -> {
+                Type elementType = Types.getElementType(type);
+                for (Object item : (List<?>) obj) {
+                    writeObject(elementBuilder, elementType, item);
+                }
+            });
         }
-        else if (Types.isMapType(type)) {
-            BlockBuilder mapBlockBuilder = builder.beginBlockEntry();
-            for (Entry<?, ?> entry : ((Map<?, ?>) obj).entrySet()) {
-                writeObject(mapBlockBuilder, Types.getKeyType(type), entry.getKey());
-                writeObject(mapBlockBuilder, Types.getValueType(type), entry.getValue());
-            }
-            builder.closeEntry();
+        else if (type instanceof MapType mapType) {
+            ((MapBlockBuilder) builder).buildEntry((keyBuilder, valueBuilder) -> {
+                for (Entry<?, ?> entry : ((Map<?, ?>) obj).entrySet()) {
+                    writeObject(keyBuilder, mapType.getKeyType(), entry.getKey());
+                    writeObject(valueBuilder, mapType.getValueType(), entry.getValue());
+                }
+            });
         }
         else {
             TypeUtils.writeNativeValue(type, builder, obj);
@@ -597,7 +594,7 @@ public interface AccumuloRowSerializer
 
     /**
      * Recursive helper function used by {@link AccumuloRowSerializer#getArrayFromBlock} and
-     * {@link AccumuloRowSerializer#getMapFromBlock} to decode the Block into a Java type.
+     * {@link AccumuloRowSerializer#getMapFromSqlMap} to decode the Block into a Java type.
      *
      * @param type Trino type
      * @param block Block to decode
@@ -606,20 +603,18 @@ public interface AccumuloRowSerializer
      */
     static Object readObject(Type type, Block block, int position)
     {
-        if (Types.isArrayType(type)) {
-            Type elementType = Types.getElementType(type);
-            return getArrayFromBlock(elementType, block.getObject(position, Block.class));
+        if (type instanceof ArrayType arrayType) {
+            Type elementType = arrayType.getElementType();
+            return getArrayFromBlock(elementType, arrayType.getObject(block, position));
         }
-        else if (Types.isMapType(type)) {
-            return getMapFromBlock(type, block.getObject(position, Block.class));
+        if (type instanceof MapType mapType) {
+            return getMapFromSqlMap(type, mapType.getObject(block, position));
         }
-        else {
-            if (type.getJavaType() == Slice.class) {
-                Slice slice = (Slice) TypeUtils.readNativeValue(type, block, position);
-                return type.equals(VarcharType.VARCHAR) ? slice.toStringUtf8() : slice.getBytes();
-            }
+        if (type.getJavaType() == Slice.class) {
+            Slice slice = (Slice) TypeUtils.readNativeValue(type, block, position);
+            return type.equals(VarcharType.VARCHAR) ? slice.toStringUtf8() : slice.getBytes();
+        }
 
-            return TypeUtils.readNativeValue(type, block, position);
-        }
+        return TypeUtils.readNativeValue(type, block, position);
     }
 }

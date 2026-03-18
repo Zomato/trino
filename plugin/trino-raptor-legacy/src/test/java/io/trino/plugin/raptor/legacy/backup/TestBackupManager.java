@@ -13,17 +13,19 @@
  */
 package io.trino.plugin.raptor.legacy.backup;
 
-import com.google.common.io.Files;
 import io.trino.plugin.raptor.legacy.storage.BackupStats;
 import io.trino.plugin.raptor.legacy.storage.FileStorageService;
 import io.trino.spi.TrinoException;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.BeforeMethod;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -32,51 +34,53 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 
-import static com.google.common.io.Files.createTempDir;
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.plugin.raptor.legacy.RaptorErrorCode.RAPTOR_BACKUP_CORRUPTION;
 import static io.trino.plugin.raptor.legacy.RaptorErrorCode.RAPTOR_BACKUP_ERROR;
-import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.file.Files.createTempDirectory;
+import static java.nio.file.Files.writeString;
 import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertTrue;
-import static org.testng.FileAssert.assertFile;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
+import static org.junit.jupiter.api.parallel.ExecutionMode.SAME_THREAD;
 
-@Test(singleThreaded = true)
+@TestInstance(PER_METHOD)
+@Execution(SAME_THREAD)
 public class TestBackupManager
 {
     private static final UUID FAILURE_UUID = randomUUID();
     private static final UUID CORRUPTION_UUID = randomUUID();
 
-    private File temporary;
+    private Path temporary;
     private BackupStore backupStore;
     private FileStorageService storageService;
     private BackupManager backupManager;
 
-    @BeforeMethod
+    @BeforeEach
     public void setup()
+            throws IOException
     {
-        temporary = createTempDir();
+        temporary = createTempDirectory(null);
 
-        FileBackupStore fileStore = new FileBackupStore(new File(temporary, "backup"));
+        FileBackupStore fileStore = new FileBackupStore(temporary.resolve("backup").toFile());
         fileStore.start();
         backupStore = new TestingBackupStore(fileStore);
 
-        storageService = new FileStorageService(new File(temporary, "data"));
+        storageService = new FileStorageService(temporary.resolve("data").toFile());
         storageService.start();
 
         backupManager = new BackupManager(Optional.of(backupStore), storageService, 5);
     }
 
-    @AfterMethod(alwaysRun = true)
+    @AfterEach
     public void tearDown()
             throws Exception
     {
-        deleteRecursively(temporary.toPath(), ALLOW_INSECURE);
+        deleteRecursively(temporary, ALLOW_INSECURE);
         backupManager.shutdown();
     }
 
@@ -90,15 +94,15 @@ public class TestBackupManager
         List<CompletableFuture<?>> futures = new ArrayList<>();
         List<UUID> uuids = new ArrayList<>(5);
         for (int i = 0; i < 5; i++) {
-            File file = new File(temporary, "file" + i);
-            Files.write("hello world", file, UTF_8);
+            File file = temporary.resolve("file" + i).toFile();
+            writeString(file.toPath(), "hello world");
             uuids.add(randomUUID());
 
             futures.add(backupManager.submit(uuids.get(i), file));
         }
         futures.forEach(CompletableFuture::join);
         for (UUID uuid : uuids) {
-            assertTrue(backupStore.shardExists(uuid));
+            assertThat(backupStore.shardExists(uuid)).isTrue();
         }
 
         assertBackupStats(5, 0, 0);
@@ -112,14 +116,14 @@ public class TestBackupManager
         assertEmptyStagingDirectory();
         assertBackupStats(0, 0, 0);
 
-        File file = new File(temporary, "failure");
-        Files.write("hello world", file, UTF_8);
+        File file = temporary.resolve("failure").toFile();
+        writeString(file.toPath(), "hello world");
 
         assertThatThrownBy(() -> backupManager.submit(FAILURE_UUID, file).get(10, SECONDS))
                 .isInstanceOfSatisfying(ExecutionException.class, wrapper -> {
                     TrinoException e = (TrinoException) wrapper.getCause();
-                    assertEquals(e.getErrorCode(), RAPTOR_BACKUP_ERROR.toErrorCode());
-                    assertEquals(e.getMessage(), "Backup failed for testing");
+                    assertThat(e.getErrorCode()).isEqualTo(RAPTOR_BACKUP_ERROR.toErrorCode());
+                    assertThat(e.getMessage()).isEqualTo("Backup failed for testing");
                 });
 
         assertBackupStats(0, 1, 0);
@@ -133,19 +137,19 @@ public class TestBackupManager
         assertEmptyStagingDirectory();
         assertBackupStats(0, 0, 0);
 
-        File file = new File(temporary, "corrupt");
-        Files.write("hello world", file, UTF_8);
+        File file = temporary.resolve("corrupt").toFile();
+        writeString(file.toPath(), "hello world");
 
         assertThatThrownBy(() -> backupManager.submit(CORRUPTION_UUID, file).get(10, SECONDS))
                 .isInstanceOfSatisfying(ExecutionException.class, wrapper -> {
                     TrinoException e = (TrinoException) wrapper.getCause();
-                    assertEquals(e.getErrorCode(), RAPTOR_BACKUP_CORRUPTION.toErrorCode());
-                    assertEquals(e.getMessage(), "Backup is corrupt after write: " + CORRUPTION_UUID);
+                    assertThat(e.getErrorCode()).isEqualTo(RAPTOR_BACKUP_CORRUPTION.toErrorCode());
+                    assertThat(e.getMessage()).isEqualTo("Backup is corrupt after write: " + CORRUPTION_UUID);
                 });
 
         File quarantineBase = storageService.getQuarantineFile(CORRUPTION_UUID);
-        assertFile(new File(quarantineBase.getPath() + ".original"));
-        assertFile(new File(quarantineBase.getPath() + ".restored"));
+        assertThat(new File(quarantineBase.getPath() + ".original")).isFile();
+        assertThat(new File(quarantineBase.getPath() + ".restored")).isFile();
 
         assertBackupStats(0, 1, 1);
         assertEmptyStagingDirectory();
@@ -154,15 +158,15 @@ public class TestBackupManager
     private void assertEmptyStagingDirectory()
     {
         File staging = storageService.getStagingFile(randomUUID()).getParentFile();
-        assertEquals(staging.list(), new String[] {});
+        assertThat(staging.list()).isEqualTo(new String[] {});
     }
 
     private void assertBackupStats(int successCount, int failureCount, int corruptionCount)
     {
         BackupStats stats = backupManager.getStats();
-        assertEquals(stats.getBackupSuccess().getTotalCount(), successCount);
-        assertEquals(stats.getBackupFailure().getTotalCount(), failureCount);
-        assertEquals(stats.getBackupCorruption().getTotalCount(), corruptionCount);
+        assertThat(stats.getBackupSuccess().getTotalCount()).isEqualTo(successCount);
+        assertThat(stats.getBackupFailure().getTotalCount()).isEqualTo(failureCount);
+        assertThat(stats.getBackupCorruption().getTotalCount()).isEqualTo(corruptionCount);
     }
 
     private static class TestingBackupStore

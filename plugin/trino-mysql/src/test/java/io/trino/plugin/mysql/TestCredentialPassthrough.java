@@ -18,54 +18,60 @@ import io.trino.Session;
 import io.trino.spi.security.Identity;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
-import org.testng.annotations.AfterClass;
-import org.testng.annotations.BeforeClass;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Map;
 
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestCredentialPassthrough
 {
-    private TestingMySqlServer mysqlServer;
+    private TestingMySqlServer mySqlServer;
     private QueryRunner queryRunner;
 
     @Test
     public void testCredentialPassthrough()
     {
-        queryRunner.execute(getSession(mysqlServer), "CREATE TABLE test_create (a bigint, b double, c varchar)");
+        queryRunner.execute(getSession(mySqlServer), "CREATE TABLE test_create (a bigint, b double, c varchar)");
     }
 
-    @BeforeClass
+    @BeforeAll
     public void createQueryRunner()
             throws Exception
     {
-        mysqlServer = new TestingMySqlServer();
+        mySqlServer = new TestingMySqlServer();
         try {
             queryRunner = DistributedQueryRunner.builder(testSessionBuilder().build()).build();
             queryRunner.installPlugin(new MySqlPlugin());
             Map<String, String> properties = ImmutableMap.<String, String>builder()
-                    .put("connection-url", mysqlServer.getJdbcUrl())
+                    .put("connection-url", mySqlServer.getJdbcUrl())
                     .put("user-credential-name", "mysql.user")
                     .put("password-credential-name", "mysql.password")
-                    .build();
+                    .buildOrThrow();
             queryRunner.createCatalog("mysql", "mysql", properties);
         }
         catch (Exception e) {
-            closeAllSuppress(e, queryRunner, mysqlServer);
+            closeAllSuppress(e, queryRunner, mySqlServer);
             throw e;
         }
     }
 
-    @AfterClass(alwaysRun = true)
+    @AfterAll
     public final void destroy()
     {
         queryRunner.close();
         queryRunner = null;
-        mysqlServer.close();
-        mysqlServer = null;
+        mySqlServer.close();
+        mySqlServer = null;
     }
 
     private static Session getSession(TestingMySqlServer mySqlServer)

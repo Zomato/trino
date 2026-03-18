@@ -20,20 +20,22 @@ import com.google.common.base.Splitter;
 import com.google.common.base.Stopwatch;
 import com.google.common.collect.ImmutableList;
 import com.google.common.io.RecursiveDeleteOption;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
+import dev.failsafe.Failsafe;
+import dev.failsafe.FailsafeExecutor;
+import dev.failsafe.Timeout;
+import dev.failsafe.function.CheckedRunnable;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
-import net.jodah.failsafe.Failsafe;
-import net.jodah.failsafe.FailsafeExecutor;
-import net.jodah.failsafe.Timeout;
-import net.jodah.failsafe.function.CheckedRunnable;
+import io.trino.testing.containers.ConditionalPullPolicy;
 import org.testcontainers.containers.BindMode;
 import org.testcontainers.containers.FixedHostPortGenericContainer;
 import org.testcontainers.containers.SelinuxContext;
 import org.testcontainers.containers.wait.strategy.WaitAllStrategy;
 import org.testcontainers.containers.wait.strategy.WaitStrategy;
+import org.testcontainers.images.ImagePullPolicy;
 import org.testcontainers.images.builder.Transferable;
-
-import javax.annotation.concurrent.GuardedBy;
+import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -44,7 +46,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -69,10 +70,11 @@ public class DockerContainer
     private static final Logger log = Logger.get(DockerContainer.class);
     private static final long NANOSECONDS_PER_SECOND = 1_000 * 1_000 * 1_000L;
 
-    private static final Timeout asyncTimeout = Timeout.of(ofSeconds(30))
-            .withCancel(true);
+    private static final Timeout<ExecResult> asyncTimeout = Timeout.<ExecResult>builder(ofSeconds(30))
+            .withInterrupt()
+            .build();
 
-    private static final FailsafeExecutor executor = Failsafe
+    private static final FailsafeExecutor<ExecResult> executor = Failsafe
             .with(asyncTimeout)
             .with(Executors.newCachedThreadPool(daemonThreadsNamed("docker-container-%d")));
 
@@ -84,9 +86,10 @@ public class DockerContainer
     @GuardedBy("this")
     private OptionalLong lastStartFinishTimeNanos = OptionalLong.empty();
 
-    private List<String> logPaths = new ArrayList<>();
-    private Optional<EnvironmentListener> listener = Optional.empty();
+    private final List<String> logPaths = new ArrayList<>();
+    private final List<ContainerListener> listeners = new ArrayList<>();
     private boolean temporary;
+    private static final ImagePullPolicy pullPolicy = new ConditionalPullPolicy();
 
     public DockerContainer(String dockerImageName, String logicalName)
     {
@@ -95,6 +98,16 @@ public class DockerContainer
 
         // workaround for https://github.com/testcontainers/testcontainers-java/pull/2861
         setCopyToFileContainerPathMap(new LinkedHashMap<>());
+
+        this.withImagePullPolicy(pullPolicy);
+    }
+
+    @Override
+    public void setDockerImageName(String dockerImageName)
+    {
+        DockerImageName canonicalName = DockerImageName.parse(requireNonNull(dockerImageName, "dockerImageName is null"));
+        setImage(CompletableFuture.completedFuture(canonicalName.toString()));
+        withImagePullPolicy(pullPolicy);
     }
 
     public String getLogicalName()
@@ -102,9 +115,9 @@ public class DockerContainer
         return logicalName;
     }
 
-    public DockerContainer withEnvironmentListener(Optional<EnvironmentListener> listener)
+    public DockerContainer addContainerListener(ContainerListener listener)
     {
-        this.listener = requireNonNull(listener, "listener is null");
+        listeners.add(listener);
         return this;
     }
 
@@ -186,7 +199,10 @@ public class DockerContainer
             lastStartFinishTimeNanos = OptionalLong.empty();
         }
         super.containerIsStarting(containerInfo);
-        this.listener.ifPresent(listener -> listener.containerStarting(this, containerInfo));
+
+        for (ContainerListener listener : listeners) {
+            listener.containerStarting(this, containerInfo);
+        }
     }
 
     @Override
@@ -197,21 +213,27 @@ public class DockerContainer
             lastStartFinishTimeNanos = OptionalLong.of(System.nanoTime());
         }
         super.containerIsStarted(containerInfo);
-        this.listener.ifPresent(listener -> listener.containerStarted(this, containerInfo));
+        for (ContainerListener listener : listeners) {
+            listener.containerStarted(this, containerInfo);
+        }
     }
 
     @Override
     protected void containerIsStopping(InspectContainerResponse containerInfo)
     {
         super.containerIsStopping(containerInfo);
-        this.listener.ifPresent(listener -> listener.containerStopping(this, containerInfo));
+        for (ContainerListener listener : listeners) {
+            listener.containerStopping(this, containerInfo);
+        }
     }
 
     @Override
     protected void containerIsStopped(InspectContainerResponse containerInfo)
     {
         super.containerIsStopped(containerInfo);
-        this.listener.ifPresent(listener -> listener.containerStopped(this, containerInfo));
+        for (ContainerListener listener : listeners) {
+            listener.containerStopped(this, containerInfo);
+        }
     }
 
     private void copyFileToContainer(String containerPath, CheckedRunnable copy)
@@ -257,7 +279,7 @@ public class DockerContainer
         log.info("Executing command '%s' in container %s", fullCommand, logicalName);
 
         try {
-            return (ExecResult) executor.getAsync(() -> execInContainer(command)).get();
+            return executor.getAsync(() -> execInContainer(command)).get();
         }
         catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -375,7 +397,7 @@ public class DockerContainer
         try {
             return super.isHealthy();
         }
-        catch (RuntimeException ignored) {
+        catch (RuntimeException _) {
             // Container without health checks will throw
             return true;
         }

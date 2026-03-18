@@ -17,26 +17,22 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Multimap;
+import com.google.common.collect.ListMultimap;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.stats.CounterStat;
 import io.airlift.stats.Distribution;
 import io.airlift.units.Duration;
 import io.trino.Session;
-import io.trino.execution.Lifespan;
 import io.trino.execution.TaskId;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
+import io.trino.spi.metrics.Metrics;
 import org.joda.time.DateTime;
 
-import javax.annotation.concurrent.ThreadSafe;
-
-import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Map.Entry;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -46,9 +42,9 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.succinctBytes;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -60,6 +56,7 @@ public class PipelineContext
     private final TaskContext taskContext;
     private final Executor notificationExecutor;
     private final ScheduledExecutorService yieldExecutor;
+    private final ScheduledExecutorService timeoutExecutor;
     private final int pipelineId;
 
     private final boolean inputPipeline;
@@ -69,7 +66,9 @@ public class PipelineContext
     private final List<DriverContext> drivers = new CopyOnWriteArrayList<>();
 
     private final AtomicInteger totalSplits = new AtomicInteger();
+    private final AtomicLong totalSplitsWeight = new AtomicLong();
     private final AtomicInteger completedDrivers = new AtomicInteger();
+    private final AtomicLong completedSplitsWeight = new AtomicLong();
 
     private final AtomicReference<DateTime> executionStartTime = new AtomicReference<>();
     private final AtomicReference<DateTime> lastExecutionStartTime = new AtomicReference<>();
@@ -95,16 +94,22 @@ public class PipelineContext
     private final CounterStat processedInputDataSize = new CounterStat();
     private final CounterStat processedInputPositions = new CounterStat();
 
+    private final AtomicLong inputBlockedTime = new AtomicLong();
+
     private final CounterStat outputDataSize = new CounterStat();
     private final CounterStat outputPositions = new CounterStat();
+
+    private final AtomicLong outputBlockedTime = new AtomicLong();
 
     private final AtomicLong physicalWrittenDataSize = new AtomicLong();
 
     private final ConcurrentMap<Integer, OperatorStats> operatorSummaries = new ConcurrentHashMap<>();
+    // pre-merged metrics which are shared among instances of given operator within pipeline
+    private final ConcurrentMap<Integer, Metrics> pipelineOperatorMetrics = new ConcurrentHashMap<>();
 
     private final MemoryTrackingContext pipelineMemoryContext;
 
-    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, ScheduledExecutorService yieldExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
+    public PipelineContext(int pipelineId, TaskContext taskContext, Executor notificationExecutor, ScheduledExecutorService yieldExecutor, ScheduledExecutorService timeoutExecutor, MemoryTrackingContext pipelineMemoryContext, boolean inputPipeline, boolean outputPipeline, boolean partitioned)
     {
         this.pipelineId = pipelineId;
         this.inputPipeline = inputPipeline;
@@ -113,6 +118,7 @@ public class PipelineContext
         this.taskContext = requireNonNull(taskContext, "taskContext is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
         this.yieldExecutor = requireNonNull(yieldExecutor, "yieldExecutor is null");
+        this.timeoutExecutor = requireNonNull(timeoutExecutor, "timeoutExecutor is null");
         this.pipelineMemoryContext = requireNonNull(pipelineMemoryContext, "pipelineMemoryContext is null");
         // Initialize the local memory contexts with the ExchangeOperator tag as ExchangeOperator will do the local memory allocations
         pipelineMemoryContext.initializeLocalMemoryContexts(ExchangeOperator.class.getSimpleName());
@@ -145,17 +151,19 @@ public class PipelineContext
 
     public DriverContext addDriverContext()
     {
-        return addDriverContext(Lifespan.taskWide());
+        return addDriverContext(0);
     }
 
-    public DriverContext addDriverContext(Lifespan lifespan)
+    public DriverContext addDriverContext(long splitWeight)
     {
+        checkArgument(partitioned || splitWeight == 0, "Only partitioned splits should have weights");
         DriverContext driverContext = new DriverContext(
                 this,
                 notificationExecutor,
                 yieldExecutor,
+                timeoutExecutor,
                 pipelineMemoryContext.newMemoryTrackingContext(),
-                lifespan);
+                splitWeight);
         drivers.add(driverContext);
         return driverContext;
     }
@@ -165,10 +173,18 @@ public class PipelineContext
         return taskContext.getSession();
     }
 
-    public void splitsAdded(int count)
+    public void splitsAdded(int count, long weightSum)
     {
-        checkArgument(count >= 0);
+        checkArgument(count >= 0 && weightSum >= 0);
         totalSplits.addAndGet(count);
+        if (partitioned && weightSum != 0) {
+            totalSplitsWeight.addAndGet(weightSum);
+        }
+    }
+
+    public void setPipelineOperatorMetrics(int operatorId, Metrics metrics)
+    {
+        pipelineOperatorMetrics.put(operatorId, metrics);
     }
 
     public void driverFinished(DriverContext driverContext)
@@ -185,6 +201,9 @@ public class PipelineContext
         DriverStats driverStats = driverContext.getDriverStats();
 
         completedDrivers.getAndIncrement();
+        if (partitioned) {
+            completedSplitsWeight.addAndGet(driverContext.getSplitWeight());
+        }
 
         queuedTime.add(driverStats.getQueuedTime().roundTo(NANOSECONDS));
         elapsedTime.add(driverStats.getElapsedTime().roundTo(NANOSECONDS));
@@ -197,7 +216,8 @@ public class PipelineContext
         // merge the operator stats into the operator summary
         List<OperatorStats> operators = driverStats.getOperatorStats();
         for (OperatorStats operator : operators) {
-            operatorSummaries.merge(operator.getOperatorId(), operator, OperatorStats::add);
+            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operator.getOperatorId(), Metrics.EMPTY);
+            operatorSummaries.merge(operator.getOperatorId(), operator, (first, second) -> first.addFillingPipelineMetrics(second, pipelineLevelMetrics));
         }
 
         physicalInputDataSize.update(driverStats.getPhysicalInputDataSize().toBytes());
@@ -213,8 +233,12 @@ public class PipelineContext
         processedInputDataSize.update(driverStats.getProcessedInputDataSize().toBytes());
         processedInputPositions.update(driverStats.getProcessedInputPositions());
 
+        inputBlockedTime.getAndAdd(driverStats.getInputBlockedTime().roundTo(NANOSECONDS));
+
         outputDataSize.update(driverStats.getOutputDataSize().toBytes());
         outputPositions.update(driverStats.getOutputPositions());
+
+        outputBlockedTime.getAndAdd(driverStats.getOutputBlockedTime().roundTo(NANOSECONDS));
 
         physicalWrittenDataSize.getAndAdd(driverStats.getPhysicalWrittenDataSize().toBytes());
     }
@@ -229,14 +253,14 @@ public class PipelineContext
         taskContext.start();
     }
 
-    public void failed(Throwable cause)
+    public void driverFailed(Throwable cause)
     {
         taskContext.failed(cause);
     }
 
-    public boolean isDone()
+    public boolean isTerminatingOrDone()
     {
-        return taskContext.isDone();
+        return taskContext.isTerminatingOrDone();
     }
 
     public synchronized ListenableFuture<Void> reserveSpill(long bytes)
@@ -250,14 +274,9 @@ public class PipelineContext
         taskContext.freeSpill(bytes);
     }
 
-    public LocalMemoryContext localSystemMemoryContext()
+    public LocalMemoryContext localMemoryContext()
     {
-        return pipelineMemoryContext.localSystemMemoryContext();
-    }
-
-    public void moreMemoryAvailable()
-    {
-        drivers.forEach(DriverContext::moreMemoryAvailable);
+        return pipelineMemoryContext.localUserMemoryContext();
     }
 
     public boolean isPerOperatorCpuTimerEnabled()
@@ -310,16 +329,37 @@ public class PipelineContext
         return stat;
     }
 
+    public long getWriterInputDataSize()
+    {
+        // Avoid using stream api due to performance reasons
+        long writerInputDataSize = 0;
+        for (DriverContext context : drivers) {
+            writerInputDataSize += context.getWriterInputDataSize();
+        }
+        return writerInputDataSize;
+    }
+
     public long getPhysicalWrittenDataSize()
     {
-        return drivers.stream()
-                .mapToLong(DriverContext::getPhysicalWrittenDataSize)
-                .sum();
+        // Avoid using stream api due to performance reasons
+        long physicalWrittenBytes = 0;
+        for (DriverContext context : drivers) {
+            physicalWrittenBytes += context.getPhysicalWrittenDataSize();
+        }
+        return physicalWrittenBytes;
     }
 
     public PipelineStatus getPipelineStatus()
     {
-        return getPipelineStatus(drivers.iterator(), totalSplits.get(), completedDrivers.get(), partitioned);
+        return getPipelineStatus(drivers.iterator(), totalSplits.get(), completedDrivers.get(), getActivePartitionedSplitsWeight(), partitioned);
+    }
+
+    private long getActivePartitionedSplitsWeight()
+    {
+        if (partitioned) {
+            return totalSplitsWeight.get() - completedSplitsWeight.get();
+        }
+        return 0;
     }
 
     public PipelineStats getPipelineStats()
@@ -335,7 +375,7 @@ public class PipelineContext
         int completedDrivers = this.completedDrivers.get();
         List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers);
         int totalSplits = this.totalSplits.get();
-        PipelineStatus pipelineStatus = getPipelineStatus(driverContexts.iterator(), totalSplits, completedDrivers, partitioned);
+        PipelineStatusBuilder pipelineStatusBuilder = new PipelineStatusBuilder(totalSplits, completedDrivers, getActivePartitionedSplitsWeight(), partitioned);
 
         int totalDrivers = completedDrivers + driverContexts.size();
 
@@ -359,18 +399,33 @@ public class PipelineContext
         long processedInputPositions = this.processedInputPositions.getTotalCount();
         long physicalInputReadTime = this.physicalInputReadTime.get();
 
+        long inputBlockedTime = this.inputBlockedTime.get();
+
         long outputDataSize = this.outputDataSize.getTotalCount();
         long outputPositions = this.outputPositions.getTotalCount();
 
+        long outputBlockedTime = this.outputBlockedTime.get();
+
         long physicalWrittenDataSize = this.physicalWrittenDataSize.get();
 
-        List<DriverStats> drivers = new ArrayList<>();
+        ImmutableSet.Builder<BlockedReason> blockedReasons = ImmutableSet.builder();
+        boolean hasUnfinishedDrivers = false;
+        boolean unfinishedDriversFullyBlocked = true;
 
         TreeMap<Integer, OperatorStats> operatorSummaries = new TreeMap<>(this.operatorSummaries);
-        Multimap<Integer, OperatorStats> runningOperators = ArrayListMultimap.create();
+        // Expect the same number of operators as existing summaries, with one operator per driver context in the resulting multimap
+        ListMultimap<Integer, OperatorStats> runningOperators = ArrayListMultimap.create(operatorSummaries.size(), driverContexts.size());
+        ImmutableList.Builder<DriverStats> drivers = ImmutableList.builderWithExpectedSize(driverContexts.size());
         for (DriverContext driverContext : driverContexts) {
             DriverStats driverStats = driverContext.getDriverStats();
             drivers.add(driverStats);
+            pipelineStatusBuilder.accumulate(driverStats, driverContext.getSplitWeight());
+            if (driverStats.getStartTime() != null && driverStats.getEndTime() == null) {
+                // driver has started running, but not yet completed
+                hasUnfinishedDrivers = true;
+                unfinishedDriversFullyBlocked &= driverStats.isFullyBlocked();
+                blockedReasons.addAll(driverStats.getBlockedReasons());
+            }
 
             queuedTime.add(driverStats.getQueuedTime().roundTo(NANOSECONDS));
             elapsedTime.add(driverStats.getElapsedTime().roundTo(NANOSECONDS));
@@ -379,9 +434,8 @@ public class PipelineContext
             totalCpuTime += driverStats.getTotalCpuTime().roundTo(NANOSECONDS);
             totalBlockedTime += driverStats.getTotalBlockedTime().roundTo(NANOSECONDS);
 
-            List<OperatorStats> operators = driverContext.getOperatorStats();
-            for (OperatorStats operator : operators) {
-                runningOperators.put(operator.getOperatorId(), operator);
+            for (OperatorStats operatorStats : driverStats.getOperatorStats()) {
+                runningOperators.put(operatorStats.getOperatorId(), operatorStats);
             }
 
             physicalInputDataSize += driverStats.getPhysicalInputDataSize().toBytes();
@@ -397,32 +451,43 @@ public class PipelineContext
             processedInputDataSize += driverStats.getProcessedInputDataSize().toBytes();
             processedInputPositions += driverStats.getProcessedInputPositions();
 
+            inputBlockedTime += driverStats.getInputBlockedTime().roundTo(NANOSECONDS);
+
             outputDataSize += driverStats.getOutputDataSize().toBytes();
             outputPositions += driverStats.getOutputPositions();
+
+            outputBlockedTime += driverStats.getOutputBlockedTime().roundTo(NANOSECONDS);
 
             physicalWrittenDataSize += driverStats.getPhysicalWrittenDataSize().toBytes();
         }
 
-        // merge the running operator stats into the operator summary
-        for (Entry<Integer, OperatorStats> entry : runningOperators.entries()) {
-            OperatorStats current = operatorSummaries.get(entry.getKey());
-            if (current == null) {
-                current = entry.getValue();
+        // Computes the combined stats from existing completed operators and those still running
+        BiFunction<Integer, OperatorStats, OperatorStats> combineOperatorStats = (operatorId, current) -> {
+            List<OperatorStats> runningStats = runningOperators.get(operatorId);
+            if (runningStats.isEmpty()) {
+                return current;
+            }
+            Metrics pipelineLevelMetrics = pipelineOperatorMetrics.getOrDefault(operatorId, Metrics.EMPTY);
+            if (current != null) {
+                return current.addFillingPipelineMetrics(runningStats, pipelineLevelMetrics);
             }
             else {
-                current = current.add(entry.getValue());
+                OperatorStats combined = runningStats.get(0);
+                if (runningStats.size() > 1) {
+                    combined = combined.addFillingPipelineMetrics(runningStats.subList(1, runningStats.size()), pipelineLevelMetrics);
+                }
+                else if (pipelineLevelMetrics != Metrics.EMPTY) {
+                    combined = combined.withPipelineMetrics(pipelineLevelMetrics);
+                }
+                return combined;
             }
-            operatorSummaries.put(entry.getKey(), current);
+        };
+        for (Integer operatorId : runningOperators.keySet()) {
+            operatorSummaries.compute(operatorId, combineOperatorStats);
         }
 
-        Set<DriverStats> runningDriverStats = drivers.stream()
-                .filter(driver -> driver.getEndTime() == null && driver.getStartTime() != null)
-                .collect(toImmutableSet());
-        ImmutableSet<BlockedReason> blockedReasons = runningDriverStats.stream()
-                .flatMap(driver -> driver.getBlockedReasons().stream())
-                .collect(toImmutableSet());
-
-        boolean fullyBlocked = !runningDriverStats.isEmpty() && runningDriverStats.stream().allMatch(DriverStats::isFullyBlocked);
+        PipelineStatus pipelineStatus = pipelineStatusBuilder.build();
+        boolean fullyBlocked = hasUnfinishedDrivers && unfinishedDriversFullyBlocked;
 
         return new PipelineStats(
                 pipelineId,
@@ -437,14 +502,15 @@ public class PipelineContext
                 totalDrivers,
                 pipelineStatus.getQueuedDrivers(),
                 pipelineStatus.getQueuedPartitionedDrivers(),
+                pipelineStatus.getQueuedPartitionedSplitsWeight(),
                 pipelineStatus.getRunningDrivers(),
                 pipelineStatus.getRunningPartitionedDrivers(),
+                pipelineStatus.getRunningPartitionedSplitsWeight(),
                 pipelineStatus.getBlockedDrivers(),
                 completedDrivers,
 
                 succinctBytes(pipelineMemoryContext.getUserMemory()),
                 succinctBytes(pipelineMemoryContext.getRevocableMemory()),
-                succinctBytes(pipelineMemoryContext.getSystemMemory()),
 
                 queuedTime.snapshot(),
                 elapsedTime.snapshot(),
@@ -453,7 +519,7 @@ public class PipelineContext
                 new Duration(totalCpuTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 new Duration(totalBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
                 fullyBlocked,
-                blockedReasons,
+                blockedReasons.build(),
 
                 succinctBytes(physicalInputDataSize),
                 physicalInputPositions,
@@ -468,13 +534,17 @@ public class PipelineContext
                 succinctBytes(processedInputDataSize),
                 processedInputPositions,
 
+                new Duration(inputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+
                 succinctBytes(outputDataSize),
                 outputPositions,
+
+                new Duration(outputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
 
                 succinctBytes(physicalWrittenDataSize),
 
                 ImmutableList.copyOf(operatorSummaries.values()),
-                drivers);
+                drivers.build());
     }
 
     public <C, R> R accept(QueryContextVisitor<C, R> visitor, C context)
@@ -495,10 +565,32 @@ public class PipelineContext
         return pipelineMemoryContext;
     }
 
-    private static PipelineStatus getPipelineStatus(Iterator<DriverContext> driverContextsIterator, int totalSplits, int completedDrivers, boolean partitioned)
+    private static PipelineStatus getPipelineStatus(Iterator<DriverContext> driverContextsIterator, int totalSplits, int completedDrivers, long activePartitionedSplitsWeight, boolean partitioned)
     {
-        int runningDrivers = 0;
-        int blockedDrivers = 0;
+        PipelineStatusBuilder builder = new PipelineStatusBuilder(totalSplits, completedDrivers, activePartitionedSplitsWeight, partitioned);
+        while (driverContextsIterator.hasNext()) {
+            builder.accumulate(driverContextsIterator.next());
+        }
+        return builder.build();
+    }
+
+    /**
+     * Allows building a {@link PipelineStatus} either from a series of {@link DriverContext} instances or
+     * {@link DriverStats} instances. In {@link PipelineContext#getPipelineStats()} where {@link DriverStats}
+     * instances are already created as a state snapshot of {@link DriverContext}, using those instead of
+     * re-checking the fields on {@link DriverContext} is cheaper since it avoids extra volatile reads and
+     * reduces the opportunities to read inconsistent values
+     */
+    private static final class PipelineStatusBuilder
+    {
+        private final int totalSplits;
+        private final int completedDrivers;
+        private final long activePartitionedSplitsWeight;
+        private final boolean partitioned;
+        private int runningDrivers;
+        private int blockedDrivers;
+        private long runningSplitsWeight;
+        private long blockedSplitsWeight;
         // When a split for a partitioned pipeline is delivered to a worker,
         // conceptually, the worker would have an additional driver.
         // The queuedDrivers field in PipelineStatus is supposed to represent this.
@@ -506,32 +598,77 @@ public class PipelineContext
         //
         // physically queued drivers: actual number of instantiated drivers whose execution hasn't started
         // conceptually queued drivers: includes assigned splits that haven't been turned into a driver
-        int physicallyQueuedDrivers = 0;
-        while (driverContextsIterator.hasNext()) {
-            DriverContext driverContext = driverContextsIterator.next();
+        private int physicallyQueuedDrivers;
+
+        private PipelineStatusBuilder(int totalSplits, int completedDrivers, long activePartitionedSplitsWeight, boolean partitioned)
+        {
+            this.totalSplits = totalSplits;
+            this.completedDrivers = completedDrivers;
+            this.activePartitionedSplitsWeight = activePartitionedSplitsWeight;
+            this.partitioned = partitioned;
+        }
+
+        public void accumulate(DriverContext driverContext)
+        {
             if (!driverContext.isExecutionStarted()) {
                 physicallyQueuedDrivers++;
             }
             else if (driverContext.isFullyBlocked()) {
                 blockedDrivers++;
+                blockedSplitsWeight += driverContext.getSplitWeight();
             }
             else {
                 runningDrivers++;
+                runningSplitsWeight += driverContext.getSplitWeight();
             }
         }
 
-        int queuedDrivers;
-        if (partitioned) {
-            queuedDrivers = totalSplits - runningDrivers - blockedDrivers - completedDrivers;
-            if (queuedDrivers < 0) {
-                // It is possible to observe negative here because inputs to the above expression was not taken in a snapshot.
-                queuedDrivers = 0;
+        public void accumulate(DriverStats driverStats, long splitWeight)
+        {
+            if (driverStats.getStartTime() == null) {
+                // driver has not started running
+                physicallyQueuedDrivers++;
+            }
+            else if (driverStats.isFullyBlocked()) {
+                blockedDrivers++;
+                blockedSplitsWeight += splitWeight;
+            }
+            else {
+                runningDrivers++;
+                runningSplitsWeight += splitWeight;
             }
         }
-        else {
-            queuedDrivers = physicallyQueuedDrivers;
-        }
 
-        return new PipelineStatus(queuedDrivers, runningDrivers, blockedDrivers, partitioned ? queuedDrivers : 0, partitioned ? runningDrivers : 0);
+        public PipelineStatus build()
+        {
+            int queuedDrivers;
+            int queuedPartitionedSplits;
+            int runningPartitionedSplits;
+            long queuedPartitionedSplitsWeight;
+            long runningPartitionedSplitsWeight;
+            if (partitioned) {
+                queuedDrivers = totalSplits - runningDrivers - blockedDrivers - completedDrivers;
+                if (queuedDrivers < 0) {
+                    // It is possible to observe negative here because inputs to the above expression was not taken in a snapshot.
+                    queuedDrivers = 0;
+                }
+                queuedPartitionedSplitsWeight = activePartitionedSplitsWeight - runningSplitsWeight - blockedSplitsWeight;
+                if (queuedDrivers == 0 || queuedPartitionedSplitsWeight < 0) {
+                    // negative or inconsistent count vs weight inputs might occur
+                    queuedPartitionedSplitsWeight = 0;
+                }
+                queuedPartitionedSplits = queuedDrivers;
+                runningPartitionedSplits = runningDrivers;
+                runningPartitionedSplitsWeight = runningSplitsWeight;
+            }
+            else {
+                queuedDrivers = physicallyQueuedDrivers;
+                queuedPartitionedSplits = 0;
+                queuedPartitionedSplitsWeight = 0;
+                runningPartitionedSplits = 0;
+                runningPartitionedSplitsWeight = 0;
+            }
+            return new PipelineStatus(queuedDrivers, runningDrivers, blockedDrivers, queuedPartitionedSplits, queuedPartitionedSplitsWeight, runningPartitionedSplits, runningPartitionedSplitsWeight);
+        }
     }
 }

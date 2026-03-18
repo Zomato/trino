@@ -18,7 +18,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.units.DataSize;
-import io.trino.Session;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
 import io.trino.execution.buffer.TestingPagesSerdeFactory;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.Driver;
@@ -28,138 +29,88 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.TableScanOperator;
 import io.trino.operator.TaskContext;
-import io.trino.plugin.tpch.TpchConnectorFactory;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
-import io.trino.spi.memory.MemoryPoolId;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
-import io.trino.testing.LocalQueryRunner;
 import io.trino.testing.PageConsumerOperator.PageConsumerOutputFactory;
-import org.testng.annotations.AfterMethod;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
 
-import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 
-import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
-import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static java.lang.String.format;
+import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
-import static org.testng.Assert.assertNull;
-import static org.testng.Assert.assertTrue;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
-@Test(singleThreaded = true)
-public class TestMemoryPools
+@TestInstance(PER_CLASS)
+class TestMemoryPools
 {
     private static final DataSize TEN_MEGABYTES = DataSize.of(10, MEGABYTE);
     private static final DataSize TEN_MEGABYTES_WITHOUT_TWO_BYTES = DataSize.ofBytes(TEN_MEGABYTES.toBytes() - 2);
     private static final DataSize ONE_BYTE = DataSize.ofBytes(1);
 
-    private QueryId fakeQueryId;
-    private LocalQueryRunner localQueryRunner;
-    private MemoryPool userPool;
-    private List<Driver> drivers;
-    private TaskContext taskContext;
+    private final TaskId fakeTaskId = new TaskId(new StageId(new QueryId("fake"), 0), 0, 0);
+    private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("local-query-runner-executor-%s"));
+    private final ScheduledExecutorService scheduler = newScheduledThreadPool(2, daemonThreadsNamed("local-query-runner-scheduler-%s"));
 
-    private void setUp(Supplier<List<Driver>> driversSupplier)
+    @AfterAll
+    void tearDown()
     {
-        checkState(localQueryRunner == null, "Already set up");
+        executor.shutdownNow();
+        scheduler.shutdownNow();
+    }
 
-        Session session = testSessionBuilder()
-                .setCatalog("tpch")
-                .setSchema("tiny")
-                .setSystemProperty("task_default_concurrency", "1")
-                .build();
+    private record RevocableMemoryDriver(Driver driver, RevocableMemoryOperator operator) {}
 
-        localQueryRunner = LocalQueryRunner.builder(session)
-                .withInitialTransaction()
-                .build();
-
-        // add tpch
-        localQueryRunner.createCatalog("tpch", new TpchConnectorFactory(1), ImmutableMap.of());
-
-        userPool = new MemoryPool(new MemoryPoolId("test"), TEN_MEGABYTES);
-        fakeQueryId = new QueryId("fake");
-        SpillSpaceTracker spillSpaceTracker = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+    private RevocableMemoryDriver createRevocableMemoryDriver(MemoryPool userPool, DataSize reservedPerPage, long numberOfPages)
+    {
         QueryContext queryContext = new QueryContext(new QueryId("query"),
                 TEN_MEGABYTES,
-                DataSize.of(20, MEGABYTE),
                 userPool,
                 new TestingGcMonitor(),
-                localQueryRunner.getExecutor(),
-                localQueryRunner.getScheduler(),
+                executor,
+                scheduler,
+                scheduler,
                 TEN_MEGABYTES,
-                spillSpaceTracker);
-        taskContext = createTaskContext(queryContext, localQueryRunner.getExecutor(), localQueryRunner.getDefaultSession());
-        drivers = driversSupplier.get();
-    }
+                new SpillSpaceTracker(DataSize.of(1, GIGABYTE)));
 
-    private void setUpCountStarFromOrdersWithJoin()
-    {
-        // query will reserve all memory in the user pool and discard the output
-        setUp(() -> {
-            OutputFactory outputFactory = new PageConsumerOutputFactory(types -> (page -> {}));
-            return localQueryRunner.createDrivers("SELECT COUNT(*) FROM orders JOIN lineitem ON CAST(orders.orderkey AS VARCHAR) = CAST(lineitem.orderkey AS VARCHAR)", outputFactory, taskContext);
-        });
-    }
+        TaskContext taskContext = createTaskContext(queryContext, executor, TEST_SESSION);
+        DriverContext driverContext = taskContext.addPipelineContext(0, false, false, false).addDriverContext();
+        OperatorContext revokableOperatorContext = driverContext.addOperatorContext(
+                Integer.MAX_VALUE,
+                new PlanNodeId("revokable_operator"),
+                TableScanOperator.class.getSimpleName());
 
-    private RevocableMemoryOperator setupConsumeRevocableMemory(DataSize reservedPerPage, long numberOfPages)
-    {
-        AtomicReference<RevocableMemoryOperator> createOperator = new AtomicReference<>();
-        setUp(() -> {
-            DriverContext driverContext = taskContext.addPipelineContext(0, false, false, false).addDriverContext();
-            OperatorContext revokableOperatorContext = driverContext.addOperatorContext(
-                    Integer.MAX_VALUE,
-                    new PlanNodeId("revokable_operator"),
-                    TableScanOperator.class.getSimpleName());
+        OutputFactory outputFactory = new PageConsumerOutputFactory(types -> (page -> {}));
+        Operator outputOperator = outputFactory.createOutputOperator(2, new PlanNodeId("output"), ImmutableList.of(), Function.identity(), new TestingPagesSerdeFactory()).createOperator(driverContext);
+        RevocableMemoryOperator revocableMemoryOperator = new RevocableMemoryOperator(revokableOperatorContext, reservedPerPage, numberOfPages);
 
-            OutputFactory outputFactory = new PageConsumerOutputFactory(types -> (page -> {}));
-            Operator outputOperator = outputFactory.createOutputOperator(2, new PlanNodeId("output"), ImmutableList.of(), Function.identity(), new TestingPagesSerdeFactory()).createOperator(driverContext);
-            RevocableMemoryOperator revocableMemoryOperator = new RevocableMemoryOperator(revokableOperatorContext, reservedPerPage, numberOfPages);
-            createOperator.set(revocableMemoryOperator);
-
-            Driver driver = Driver.createDriver(driverContext, revocableMemoryOperator, outputOperator);
-            return ImmutableList.of(driver);
-        });
-        return createOperator.get();
-    }
-
-    @AfterMethod(alwaysRun = true)
-    public void tearDown()
-    {
-        if (localQueryRunner != null) {
-            localQueryRunner.close();
-            localQueryRunner = null;
-        }
+        Driver driver = Driver.createDriver(driverContext, revocableMemoryOperator, outputOperator);
+        return new RevocableMemoryDriver(driver, revocableMemoryOperator);
     }
 
     @Test
-    public void testBlockingOnUserMemory()
+    void testNotifyListenerOnMemoryReserved()
     {
-        setUpCountStarFromOrdersWithJoin();
-        assertTrue(userPool.tryReserve(fakeQueryId, "test", TEN_MEGABYTES.toBytes()));
-        runDriversUntilBlocked(waitingForUserMemory());
-        assertTrue(userPool.getFreeBytes() <= 0, format("Expected empty pool but got [%d]", userPool.getFreeBytes()));
-        userPool.free(fakeQueryId, "test", TEN_MEGABYTES.toBytes());
-        assertDriversProgress(waitingForUserMemory());
-    }
-
-    @Test
-    public void testNotifyListenerOnMemoryReserved()
-    {
-        setupConsumeRevocableMemory(ONE_BYTE, 10);
+        MemoryPool userPool = new MemoryPool(TEN_MEGABYTES);
         AtomicReference<MemoryPool> notifiedPool = new AtomicReference<>();
         AtomicLong notifiedBytes = new AtomicLong();
         userPool.addListener(MemoryPoolListener.onMemoryReserved(pool -> {
@@ -167,181 +118,362 @@ public class TestMemoryPools
             notifiedBytes.set(pool.getReservedBytes());
         }));
 
-        userPool.reserve(fakeQueryId, "test", 3);
-        assertEquals(notifiedPool.get(), userPool);
-        assertEquals(notifiedBytes.get(), 3L);
+        userPool.reserve(fakeTaskId, "test", 3);
+        assertThat(notifiedPool.get()).isEqualTo(userPool);
+        assertThat(notifiedBytes.get()).isEqualTo(3L);
     }
 
     @Test
-    public void testMemoryFutureCancellation()
+    void testMemoryFutureCancellation()
     {
-        setUpCountStarFromOrdersWithJoin();
-        ListenableFuture<Void> future = userPool.reserve(fakeQueryId, "test", TEN_MEGABYTES.toBytes());
-        assertTrue(!future.isDone());
+        MemoryPool userPool = new MemoryPool(DataSize.of(100, BYTE));
+        TaskId reserveTaskId = new TaskId(new StageId(new QueryId("reserve"), 0), 0, 0);
+        assertThat(userPool.reserve(reserveTaskId, "reserve", 10)).isDone();
+
+        ListenableFuture<Void> future = userPool.reserve(fakeTaskId, "test", 95);
+        assertThat(future.isDone()).isFalse();
+
         assertThatThrownBy(() -> future.cancel(true))
                 .isInstanceOf(UnsupportedOperationException.class)
                 .hasMessage("cancellation is not supported");
-        userPool.free(fakeQueryId, "test", TEN_MEGABYTES.toBytes());
-        assertTrue(future.isDone());
+        assertThat(future.isDone()).isFalse();
+
+        userPool.free(reserveTaskId, "reserve", 10);
+        assertThat(future.isDone()).isTrue();
     }
 
     @Test
-    public void testBlockingOnRevocableMemoryFreeUser()
+    void testBlockingOnRevocableMemoryFreeUser()
     {
-        setupConsumeRevocableMemory(ONE_BYTE, 10);
-        assertTrue(userPool.tryReserve(fakeQueryId, "test", TEN_MEGABYTES_WITHOUT_TWO_BYTES.toBytes()));
+        MemoryPool userPool = new MemoryPool(TEN_MEGABYTES);
+        RevocableMemoryDriver revocableMemoryDriver = createRevocableMemoryDriver(userPool, ONE_BYTE, 10);
+        assertThat(userPool.tryReserve(fakeTaskId, "test", TEN_MEGABYTES_WITHOUT_TWO_BYTES.toBytes())).isTrue();
 
         // we expect 2 iterations as we have 2 bytes remaining in memory pool and we allocate 1 byte per page
-        assertEquals(runDriversUntilBlocked(waitingForRevocableSystemMemory()), 2);
-        assertTrue(userPool.getFreeBytes() <= 0, format("Expected empty pool but got [%d]", userPool.getFreeBytes()));
+        assertThat(runDriverUntilBlocked(revocableMemoryDriver.driver(), waitingForRevocableMemory())).isEqualTo(2);
+        assertThat(userPool.getFreeBytes() <= 0)
+                .describedAs(format("Expected empty pool but got [%d]", userPool.getFreeBytes()))
+                .isTrue();
 
         // lets free 5 bytes
-        userPool.free(fakeQueryId, "test", 5);
-        assertEquals(runDriversUntilBlocked(waitingForRevocableSystemMemory()), 5);
-        assertTrue(userPool.getFreeBytes() <= 0, format("Expected empty pool but got [%d]", userPool.getFreeBytes()));
+        userPool.free(fakeTaskId, "test", 5);
+        assertThat(runDriverUntilBlocked(revocableMemoryDriver.driver(), waitingForRevocableMemory())).isEqualTo(5);
+        assertThat(userPool.getFreeBytes() <= 0)
+                .describedAs(format("Expected empty pool but got [%d]", userPool.getFreeBytes()))
+                .isTrue();
 
         // 3 more bytes is enough for driver to finish
-        userPool.free(fakeQueryId, "test", 3);
-        assertDriversProgress(waitingForRevocableSystemMemory());
-        assertEquals(userPool.getFreeBytes(), 10);
+        userPool.free(fakeTaskId, "test", 3);
+        assertDriverProgress(revocableMemoryDriver.driver(), waitingForRevocableMemory());
+        assertThat(userPool.getFreeBytes()).isEqualTo(10);
     }
 
     @Test
-    public void testBlockingOnRevocableMemoryFreeViaRevoke()
+    void testBlockingOnRevocableMemoryFreeViaRevoke()
     {
-        RevocableMemoryOperator revocableMemoryOperator = setupConsumeRevocableMemory(ONE_BYTE, 5);
-        assertTrue(userPool.tryReserve(fakeQueryId, "test", TEN_MEGABYTES_WITHOUT_TWO_BYTES.toBytes()));
+        MemoryPool userPool = new MemoryPool(TEN_MEGABYTES);
+        RevocableMemoryDriver revocableMemoryDriver = createRevocableMemoryDriver(userPool, ONE_BYTE, 5);
+        assertThat(userPool.tryReserve(fakeTaskId, "test", TEN_MEGABYTES_WITHOUT_TWO_BYTES.toBytes())).isTrue();
 
         // we expect 2 iterations as we have 2 bytes remaining in memory pool and we allocate 1 byte per page
-        assertEquals(runDriversUntilBlocked(waitingForRevocableSystemMemory()), 2);
-        revocableMemoryOperator.getOperatorContext().requestMemoryRevoking();
+        assertThat(runDriverUntilBlocked(revocableMemoryDriver.driver(), waitingForRevocableMemory())).isEqualTo(2);
+        revocableMemoryDriver.operator().getOperatorContext().requestMemoryRevoking();
 
         // 2 more iterations
-        assertEquals(runDriversUntilBlocked(waitingForRevocableSystemMemory()), 2);
-        revocableMemoryOperator.getOperatorContext().requestMemoryRevoking();
+        assertThat(runDriverUntilBlocked(revocableMemoryDriver.driver(), waitingForRevocableMemory())).isEqualTo(2);
+        revocableMemoryDriver.operator().getOperatorContext().requestMemoryRevoking();
 
         // 3 more bytes is enough for driver to finish
-        assertDriversProgress(waitingForRevocableSystemMemory());
-        assertEquals(userPool.getFreeBytes(), 2);
+        assertDriverProgress(revocableMemoryDriver.driver(), waitingForRevocableMemory());
+        assertThat(userPool.getFreeBytes()).isEqualTo(2);
     }
 
     @Test
-    public void testTaggedAllocations()
+    void testTaggedAllocations()
     {
-        QueryId testQuery = new QueryId("test_query");
-        MemoryPool testPool = new MemoryPool(new MemoryPoolId("test"), DataSize.ofBytes(1000));
+        TaskId testTask = new TaskId(new StageId(new QueryId("test_query"), 0), 0, 0);
+        MemoryPool testPool = new MemoryPool(DataSize.ofBytes(1000));
 
-        testPool.reserve(testQuery, "test_tag", 10);
+        testPool.reserve(testTask, "test_tag", 10);
 
-        Map<String, Long> allocations = testPool.getTaggedMemoryAllocations().get(testQuery);
-        assertEquals(allocations, ImmutableMap.of("test_tag", 10L));
+        Map<String, Long> allocations = testPool.getTaggedMemoryAllocations().get(new QueryId("test_query"));
+        assertThat(allocations).isEqualTo(ImmutableMap.of("test_tag", 10L));
 
         // free 5 bytes for test_tag
-        testPool.free(testQuery, "test_tag", 5);
-        assertEquals(allocations, ImmutableMap.of("test_tag", 5L));
+        testPool.free(testTask, "test_tag", 5);
+        assertThat(allocations).isEqualTo(ImmutableMap.of("test_tag", 5L));
 
-        testPool.reserve(testQuery, "test_tag2", 20);
-        assertEquals(allocations, ImmutableMap.of("test_tag", 5L, "test_tag2", 20L));
+        testPool.reserve(testTask, "test_tag2", 20);
+        assertThat(allocations).isEqualTo(ImmutableMap.of("test_tag", 5L, "test_tag2", 20L));
 
         // free the remaining 5 bytes for test_tag
-        testPool.free(testQuery, "test_tag", 5);
-        assertEquals(allocations, ImmutableMap.of("test_tag2", 20L));
+        testPool.free(testTask, "test_tag", 5);
+        assertThat(allocations).isEqualTo(ImmutableMap.of("test_tag2", 20L));
 
         // free all for test_tag2
-        testPool.free(testQuery, "test_tag2", 20);
-        assertEquals(testPool.getTaggedMemoryAllocations().size(), 0);
+        testPool.free(testTask, "test_tag2", 20);
+        assertThat(testPool.getTaggedMemoryAllocations().size()).isEqualTo(0);
     }
 
     @Test
-    public void testMoveQuery()
+    void testPerTaskAllocations()
     {
-        QueryId testQuery = new QueryId("test_query");
-        MemoryPool pool1 = new MemoryPool(new MemoryPoolId("test"), DataSize.ofBytes(1000));
-        MemoryPool pool2 = new MemoryPool(new MemoryPoolId("test"), DataSize.ofBytes(1000));
-        pool1.reserve(testQuery, "test_tag", 10);
+        QueryId query1 = new QueryId("test_query1");
+        TaskId q1task1 = new TaskId(new StageId(query1, 0), 0, 0);
+        TaskId q1task2 = new TaskId(new StageId(query1, 0), 1, 0);
 
-        Map<String, Long> allocations = pool1.getTaggedMemoryAllocations().get(testQuery);
-        assertEquals(allocations, ImmutableMap.of("test_tag", 10L));
+        QueryId query2 = new QueryId("test_query2");
+        TaskId q2task1 = new TaskId(new StageId(query2, 0), 0, 0);
 
-        pool1.moveQuery(testQuery, pool2);
-        assertNull(pool1.getTaggedMemoryAllocations().get(testQuery));
-        allocations = pool2.getTaggedMemoryAllocations().get(testQuery);
-        assertEquals(allocations, ImmutableMap.of("test_tag", 10L));
+        MemoryPool testPool = new MemoryPool(DataSize.ofBytes(1000));
 
-        assertEquals(pool1.getFreeBytes(), 1000);
-        assertEquals(pool2.getFreeBytes(), 990);
+        // allocate for some task for q1
+        testPool.reserve(q1task1, "tag", 10);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(10L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(10L);
 
-        pool2.free(testQuery, "test", 10);
-        assertEquals(pool2.getFreeBytes(), 1000);
+        // different task same for q1
+        testPool.reserve(q1task2, "tag", 7);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(17L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(10L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+
+        // task for a different query
+        testPool.reserve(q2task1, "tag", 9);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(17L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(10L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // increase memory for one of the tasks
+        testPool.reserve(q1task1, "tag", 3);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(20L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(13L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // decrease memory for one of the tasks
+        testPool.free(q1task1, "tag", 5);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(15L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(8L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // try to reserve more than allocated by task
+        assertThatThrownBy(() -> testPool.free(q1task1, "tag", 9))
+                .hasMessage("tried to free more memory than is reserved by task");
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(15L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(8L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // zero memory for one of the tasks
+        testPool.free(q1task1, "tag", 8);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(7L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(0L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // zero memory for all query the tasks
+        testPool.free(q1task2, "tag", 7);
+        assertThat(testPool.getQueryMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryMemoryReservation(query1)).isEqualTo(0L);
+        assertThat(testPool.getQueryMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getTaskMemoryReservation(q1task1)).isEqualTo(0L);
+        assertThat(testPool.getTaskMemoryReservation(q1task2)).isEqualTo(0L);
+        assertThat(testPool.getTaskMemoryReservation(q2task1)).isEqualTo(9L);
     }
 
     @Test
-    public void testMoveUnknownQuery()
+    void testGlobalAllocations()
     {
-        QueryId testQuery = new QueryId("test_query");
-        MemoryPool pool1 = new MemoryPool(new MemoryPoolId("test"), DataSize.ofBytes(1000));
-        MemoryPool pool2 = new MemoryPool(new MemoryPoolId("test"), DataSize.ofBytes(1000));
+        MemoryPool testPool = new MemoryPool(DataSize.ofBytes(1000));
 
-        assertNull(pool1.getTaggedMemoryAllocations().get(testQuery));
+        assertThat(testPool.tryReserveConnectorMemory(999)).isTrue();
+        assertThat(testPool.tryReserveConnectorMemory(2)).isFalse();
+        assertThat(testPool.getReservedBytes()).isEqualTo(999);
+        assertThat(testPool.getConnectorsReservedBytes()).isEqualTo(999);
+        assertThat(testPool.getReservedRevocableBytes()).isEqualTo(0);
+        assertThat(testPool.getTaskMemoryReservations()).isEmpty();
+        assertThat(testPool.getQueryMemoryReservations()).isEmpty();
+        assertThat(testPool.getTaggedMemoryAllocations()).isEmpty();
 
-        pool1.moveQuery(testQuery, pool2);
-        assertNull(pool1.getTaggedMemoryAllocations().get(testQuery));
-        assertNull(pool2.getTaggedMemoryAllocations().get(testQuery));
+        testPool.freeConnectorMemory(999);
+        assertThat(testPool.getReservedBytes()).isEqualTo(0);
+        assertThat(testPool.getConnectorsReservedBytes()).isEqualTo(0);
     }
 
-    private long runDriversUntilBlocked(Predicate<OperatorContext> reason)
+    @Test
+    void testGlobalRevocableAllocations()
+    {
+        MemoryPool testPool = new MemoryPool(DataSize.ofBytes(1000));
+
+        assertThat(testPool.tryReserveRevocable(999)).isTrue();
+        assertThat(testPool.tryReserveRevocable(2)).isFalse();
+        assertThat(testPool.getReservedBytes()).isEqualTo(0);
+        assertThat(testPool.getReservedRevocableBytes()).isEqualTo(999);
+        assertThat(testPool.getTaskMemoryReservations()).isEmpty();
+        assertThat(testPool.getQueryMemoryReservations()).isEmpty();
+        assertThat(testPool.getTaggedMemoryAllocations()).isEmpty();
+
+        // non-revocable allocation should block
+        QueryId query = new QueryId("test_query1");
+        TaskId task = new TaskId(new StageId(query, 0), 0, 0);
+        ListenableFuture<Void> memoryFuture = testPool.reserve(task, "tag", 2);
+        assertThat(memoryFuture).isNotDone();
+
+        // non-revocable allocation should unblock after global revocable is freed
+        testPool.freeRevocable(999);
+        assertThat(memoryFuture).isDone();
+
+        assertThat(testPool.getReservedBytes()).isEqualTo(2L);
+        assertThat(testPool.getReservedRevocableBytes()).isEqualTo(0);
+    }
+
+    @Test
+    void testPerTaskRevocableAllocations()
+    {
+        QueryId query1 = new QueryId("test_query1");
+        TaskId q1task1 = new TaskId(new StageId(query1, 0), 0, 0);
+        TaskId q1task2 = new TaskId(new StageId(query1, 0), 1, 0);
+
+        QueryId query2 = new QueryId("test_query2");
+        TaskId q2task1 = new TaskId(new StageId(query2, 0), 0, 0);
+
+        MemoryPool testPool = new MemoryPool(DataSize.ofBytes(1000));
+
+        // allocate for some task for q1
+        testPool.reserveRevocable(q1task1, 10);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(10L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(10L);
+
+        // different task same for q1
+        testPool.reserveRevocable(q1task2, 7);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(17L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(10L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+
+        // task for a different query
+        testPool.reserveRevocable(q2task1, 9);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(17L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(10L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // increase memory for one of the tasks
+        testPool.reserveRevocable(q1task1, 3);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(20L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(13L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // decrease memory for one of the tasks
+        testPool.freeRevocable(q1task1, 5);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(15L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(8L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // try to reserve more than allocated by task
+        assertThatThrownBy(() -> testPool.freeRevocable(q1task1, 9))
+                .hasMessage("tried to free more revocable memory than is reserved by task");
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(15L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(3);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(8L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // zero memory for one of the tasks
+        testPool.freeRevocable(q1task1, 8);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(7L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(2);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(0L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(7L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+
+        // zero memory for all query the tasks
+        testPool.freeRevocable(q1task2, 7);
+        assertThat(testPool.getQueryRevocableMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query1)).isEqualTo(0L);
+        assertThat(testPool.getQueryRevocableMemoryReservation(query2)).isEqualTo(9L);
+        assertThat(testPool.getTaskRevocableMemoryReservations().keySet()).hasSize(1);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task1)).isEqualTo(0L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q1task2)).isEqualTo(0L);
+        assertThat(testPool.getTaskRevocableMemoryReservation(q2task1)).isEqualTo(9L);
+    }
+
+    private static long runDriverUntilBlocked(Driver driver, Predicate<OperatorContext> reason)
     {
         long iterationsCount = 0;
 
         // run driver, until it blocks
-        while (!isOperatorBlocked(drivers, reason)) {
-            for (Driver driver : drivers) {
-                driver.process();
-            }
+        while (!isBlockedFor(driver, reason)) {
+            driver.processForNumberOfIterations(1);
             iterationsCount++;
         }
 
         // driver should be blocked waiting for memory
-        for (Driver driver : drivers) {
-            assertFalse(driver.isFinished());
-        }
+        assertThat(driver.isFinished()).isFalse();
         return iterationsCount;
     }
 
-    private void assertDriversProgress(Predicate<OperatorContext> reason)
+    private static void assertDriverProgress(Driver driver, Predicate<OperatorContext> reason)
     {
         do {
-            assertFalse(isOperatorBlocked(drivers, reason));
-            boolean progress = false;
-            for (Driver driver : drivers) {
-                ListenableFuture<Void> blocked = driver.process();
-                progress = progress | blocked.isDone();
-            }
+            assertThat(isBlockedFor(driver, reason)).isFalse();
             // query should not block
-            assertTrue(progress);
+            assertThat(driver.processUntilBlocked()).isDone();
         }
-        while (!drivers.stream().allMatch(Driver::isFinished));
+        while (!driver.isFinished());
     }
 
-    private Predicate<OperatorContext> waitingForUserMemory()
-    {
-        return (OperatorContext operatorContext) -> !operatorContext.isWaitingForMemory().isDone();
-    }
-
-    private Predicate<OperatorContext> waitingForRevocableSystemMemory()
+    private static Predicate<OperatorContext> waitingForRevocableMemory()
     {
         return (OperatorContext operatorContext) ->
                 !operatorContext.isWaitingForRevocableMemory().isDone() &&
                         !operatorContext.isMemoryRevokingRequested();
     }
 
-    private static boolean isOperatorBlocked(List<Driver> drivers, Predicate<OperatorContext> reason)
+    private static boolean isBlockedFor(Driver driver, Predicate<OperatorContext> reason)
     {
-        for (Driver driver : drivers) {
-            for (OperatorContext operatorContext : driver.getDriverContext().getOperatorContexts()) {
-                if (reason.test(operatorContext)) {
-                    return true;
-                }
+        for (OperatorContext operatorContext : driver.getDriverContext().getOperatorContexts()) {
+            if (reason.test(operatorContext)) {
+                return true;
             }
         }
         return false;

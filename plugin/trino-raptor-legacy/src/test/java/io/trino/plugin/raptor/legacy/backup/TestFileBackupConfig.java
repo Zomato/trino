@@ -14,7 +14,7 @@
 package io.trino.plugin.raptor.legacy.backup;
 
 import com.google.common.collect.ImmutableMap;
-import org.testng.annotations.Test;
+import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.util.Map;
@@ -35,9 +35,7 @@ public class TestFileBackupConfig
     @Test
     public void testExplicitPropertyMappings()
     {
-        Map<String, String> properties = new ImmutableMap.Builder<String, String>()
-                .put("backup.directory", "/backup")
-                .build();
+        Map<String, String> properties = ImmutableMap.of("backup.directory", "/backup");
 
         FileBackupConfig expected = new FileBackupConfig()
                 .setBackupDirectory(new File("/backup"));
